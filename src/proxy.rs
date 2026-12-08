@@ -1,0 +1,334 @@
+//! The redirect path: terminate the guest's TLS with the guard CA, set the
+//! host's key header, and forward each HTTP/1.1 request to the real upstream
+//! over verified TLS. Response bodies stream frame by frame.
+
+use std::convert::Infallible;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
+use http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use http::{Request, Response, StatusCode, Uri, Version};
+use http_body::{Body, Frame, SizeHint};
+use http_body_util::{Either, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::log::Record;
+use crate::prelude::Flow;
+use crate::Guard;
+
+/// What every log record of one redirected flow shares.
+struct FlowContext {
+    guard: Arc<Guard>,
+    flow: Flow,
+    host: String,
+}
+
+impl FlowContext {
+    fn record(&self, event: &'static str) -> Record {
+        Record {
+            event,
+            machine_id: Some(self.flow.machine_id.clone()),
+            parent_id: Some(self.flow.parent_id.clone()),
+            dest: Some(self.flow.destination.to_string()),
+            host: Some(self.host.clone()),
+            host_source: Some("sni"),
+            ..Record::default()
+        }
+    }
+}
+
+pub(crate) async fn serve(guard: Arc<Guard>, stream: TcpStream, flow: Flow, host: String) {
+    let context = Arc::new(FlowContext { guard, flow, host });
+    let config = match context.guard.ca.server_config(&context.host) {
+        Ok(config) => config,
+        Err(_) => return redirect_error(&context, "certificate_issue"),
+    };
+    let stream = Prefixed {
+        prefix: Bytes::from(context.flow.initial_bytes.clone()),
+        inner: stream,
+    };
+    let tls = match TlsAcceptor::from(config).accept(stream).await {
+        Ok(tls) => tls,
+        Err(_) => return redirect_error(&context, "guest_tls_handshake"),
+    };
+    let service = {
+        let context = context.clone();
+        service_fn(move |request| forward(context.clone(), request))
+    };
+    let _ = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .serve_connection(TokioIo::new(tls), service)
+        .await;
+}
+
+fn redirect_error(context: &FlowContext, reason: &'static str) {
+    let mut record = context.record("redirect_error");
+    record.reason = Some(reason);
+    context.guard.log.write(record);
+}
+
+type GuestBody = Logged;
+
+async fn forward(
+    context: Arc<FlowContext>,
+    request: Request<Incoming>,
+) -> Result<Response<GuestBody>, Infallible> {
+    let req_bytes = Arc::new(AtomicU64::new(0));
+    let mut entry = RequestEntry {
+        context: context.clone(),
+        method: request.method().as_str().to_string(),
+        path: request.uri().path().chars().take(512).collect(),
+        status: 0,
+        reason: None,
+        req_bytes: req_bytes.clone(),
+    };
+    match send_upstream(&context, request, req_bytes).await {
+        Ok(response) => {
+            let (mut parts, body) = response.into_parts();
+            strip_hop_by_hop(&mut parts.headers);
+            entry.status = parts.status.as_u16();
+            Ok(Response::from_parts(
+                parts,
+                Logged::new(Either::Left(body), entry),
+            ))
+        }
+        Err(reason) => {
+            entry.status = StatusCode::BAD_GATEWAY.as_u16();
+            entry.reason = Some(reason);
+            let body = Full::new(Bytes::from_static(
+                b"smolvm-guard: upstream request failed\n",
+            ));
+            let mut response = Response::new(Logged::new(Either::Right(body), entry));
+            *response.status_mut() = StatusCode::BAD_GATEWAY;
+            Ok(response)
+        }
+    }
+}
+
+async fn send_upstream(
+    context: &FlowContext,
+    request: Request<Incoming>,
+    req_bytes: Arc<AtomicU64>,
+) -> Result<Response<Incoming>, &'static str> {
+    let guard = &context.guard;
+    let key = guard.keys.get(&context.host).ok_or("key_unavailable")?;
+    let (mut parts, body) = request.into_parts();
+    strip_hop_by_hop(&mut parts.headers);
+    // The guest never chooses the identity: drop every credential header it
+    // sent, then set the bound one.
+    for name in [
+        header::AUTHORIZATION,
+        header::PROXY_AUTHORIZATION,
+        HeaderName::from_static("x-api-key"),
+    ] {
+        parts.headers.remove(name);
+    }
+    parts.headers.insert(&key.header, key.value.clone());
+    let host = HeaderValue::from_str(&context.host).map_err(|_| "bad_host")?;
+    parts.headers.insert(header::HOST, host);
+    let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    parts.uri = path.parse::<Uri>().map_err(|_| "bad_uri")?;
+    parts.version = Version::HTTP_11;
+
+    let address = guard
+        .upstream_override
+        .get(&context.host)
+        .cloned()
+        .unwrap_or_else(|| format!("{}:{}", context.host, context.flow.destination.port()));
+    let tcp = TcpStream::connect(address)
+        .await
+        .map_err(|_| "upstream_connect")?;
+    let _ = tcp.set_nodelay(true);
+    let name = ServerName::try_from(context.host.clone()).map_err(|_| "bad_host")?;
+    let tls = TlsConnector::from(guard.client_tls.clone())
+        .connect(name, tcp)
+        .await
+        .map_err(|_| "upstream_tls")?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .map_err(|_| "upstream_http")?;
+    tokio::spawn(connection);
+    let body = Counted {
+        inner: body,
+        count: req_bytes,
+    };
+    sender
+        .send_request(Request::from_parts(parts, body))
+        .await
+        .map_err(|_| "upstream_http")
+}
+
+/// RFC 9110 §7.6.1: connection-specific fields are not forwarded.
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let named: Vec<HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|v| HeaderName::from_bytes(v.trim().as_bytes()).ok())
+        .collect();
+    for name in named {
+        headers.remove(name);
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+}
+
+/// Logs one request when its response body is done or dropped.
+struct RequestEntry {
+    context: Arc<FlowContext>,
+    method: String,
+    path: String,
+    status: u16,
+    reason: Option<&'static str>,
+    req_bytes: Arc<AtomicU64>,
+}
+
+struct Logged {
+    inner: Either<Incoming, Full<Bytes>>,
+    resp_bytes: u64,
+    entry: RequestEntry,
+}
+
+impl Logged {
+    fn new(inner: Either<Incoming, Full<Bytes>>, entry: RequestEntry) -> Self {
+        Self {
+            inner,
+            resp_bytes: 0,
+            entry,
+        }
+    }
+}
+
+impl Body for Logged {
+    type Data = Bytes;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &polled {
+            if let Some(data) = frame.data_ref() {
+                self.resp_bytes += data.len() as u64;
+            }
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for Logged {
+    fn drop(&mut self) {
+        let entry = &self.entry;
+        let mut record = entry.context.record("request");
+        record.method = Some(entry.method.clone());
+        record.path = Some(entry.path.clone());
+        record.status = Some(entry.status);
+        record.reason = entry.reason;
+        record.req_bytes = Some(entry.req_bytes.load(Ordering::Relaxed));
+        record.resp_bytes = Some(self.resp_bytes);
+        entry.context.guard.log.write(record);
+    }
+}
+
+/// Counts the data bytes of a request body as they pass.
+struct Counted<B> {
+    inner: B,
+    count: Arc<AtomicU64>,
+}
+
+impl<B: Body<Data = Bytes> + Unpin> Body for Counted<B> {
+    type Data = Bytes;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, B::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &polled {
+            if let Some(data) = frame.data_ref() {
+                self.count.fetch_add(data.len() as u64, Ordering::Relaxed);
+            }
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// The decider stream with the prelude's initial bytes in front: smolvm does
+/// not replay them after a redirect, and they hold the guest's ClientHello.
+struct Prefixed {
+    prefix: Bytes,
+    inner: TcpStream,
+}
+
+impl AsyncRead for Prefixed {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let n = self.prefix.len().min(buf.remaining());
+            let head = self.prefix.split_to(n);
+            buf.put_slice(&head);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Prefixed {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}

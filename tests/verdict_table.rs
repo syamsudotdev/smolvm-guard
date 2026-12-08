@@ -53,6 +53,16 @@ fn http(host_line: &str) -> Vec<u8> {
 use Decision::{AllowDirect as A, Deny as D, Redirect as R};
 use HostSource::{Http as H, Sni as S};
 
+/// Name, first bytes, verdict, host, host source, reason.
+type Row = (
+    &'static str,
+    Vec<u8>,
+    Decision,
+    Option<&'static str>,
+    Option<HostSource>,
+    &'static str,
+);
+
 #[test]
 fn verdict_table() {
     let policy = Policy::parse(
@@ -66,7 +76,7 @@ fn verdict_table() {
 
     let hello = tls("github.com");
     #[rustfmt::skip]
-    let rows: Vec<(&str, Vec<u8>, Decision, Option<&str>, Option<HostSource>, &str)> = vec![
+    let rows: Vec<Row> = vec![
         ("exact host",            tls("github.com"),                A, Some("github.com"), Some(S), "allow_list"),
         ("case and root dot",     tls("GitHub.COM."),               A, Some("github.com"), Some(S), "allow_list"),
         ("exact excludes sub",    tls("api.github.com"),            D, Some("api.github.com"), Some(S), "not_allowed"),

@@ -1,74 +1,189 @@
-//! Stub for the red test run.
-pub mod config {
-    use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
-    #[derive(Clone, Debug)]
-    pub struct KeySpec {
-        pub host: String,
-        pub header: String,
-        pub prefix: String,
-        pub env: Option<String>,
-        pub file: Option<PathBuf>,
-    }
-    #[derive(Clone, Debug)]
-    pub struct Config {
-        pub listen: SocketAddr,
-        pub token_file: Option<PathBuf>,
-        pub allow_file: PathBuf,
-        pub log_file: PathBuf,
-        pub ca_cert: PathBuf,
-        pub ca_key: PathBuf,
-        pub upstream_roots: Option<PathBuf>,
-        pub keys: Vec<KeySpec>,
-        pub upstream_override: BTreeMap<String, String>,
-    }
+//! Host egress guard for smolvm mediated egress (decider protocol version 2).
+//!
+//! One loopback decider decides each guest TCP flow from its first bytes,
+//! logs the decision, and on redirect terminates TLS for key-bound hosts to
+//! set the API key on the host side.
+
+pub mod ca;
+pub mod config;
+pub mod log;
+pub mod policy;
+pub mod prelude;
+mod proxy;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, Context};
+use http::header::{HeaderName, HeaderValue};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
+use smolvm_protocol::mediated_egress::{Decision, TOKEN_LEN};
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::config::{Config, KeySpec, TOKEN_ENV};
+use crate::log::{Logger, Record};
+use crate::policy::{decision_name, Policy};
+
+/// smolvm holds a flow at most 100 ms before it asks; this bounds a stalled
+/// or hostile local peer.
+const PRELUDE_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct BoundKey {
+    header: HeaderName,
+    value: HeaderValue,
 }
-pub mod prelude {
-    use std::net::SocketAddr;
-    pub struct Flow {
-        pub machine_id: String,
-        pub parent_id: String,
-        pub destination: SocketAddr,
-        pub initial_bytes: Vec<u8>,
-    }
-    pub fn parse(_bytes: &[u8], _token: &[u8; 32]) -> Result<Flow, String> {
-        Err("stub".into())
-    }
-    pub fn parse_token_hex(_text: &str) -> Result<[u8; 32], String> {
-        Err("stub".into())
-    }
+
+pub struct Guard {
+    token: [u8; TOKEN_LEN],
+    policy: Policy,
+    keys: HashMap<String, BoundKey>,
+    log: Logger,
+    ca: ca::GuardCa,
+    client_tls: Arc<rustls::ClientConfig>,
+    upstream_override: BTreeMap<String, String>,
 }
-pub mod policy {
-    use smolvm_protocol::mediated_egress::Decision;
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum HostSource {
-        Sni,
-        Http,
-    }
-    pub struct Verdict {
-        pub verdict: Decision,
-        pub host: Option<String>,
-        pub source: Option<HostSource>,
-        pub reason: &'static str,
-    }
-    pub struct Policy;
-    impl Policy {
-        pub fn parse(_allow: &str, _keys: &[(String, bool)]) -> Result<Policy, String> {
-            Ok(Policy)
+
+impl Guard {
+    pub fn from_config(config: &Config) -> anyhow::Result<Arc<Self>> {
+        let token_text = match &config.token_file {
+            Some(path) => std::fs::read_to_string(path)
+                .with_context(|| format!("read token {}", path.display()))?,
+            None => std::env::var(TOKEN_ENV)
+                .with_context(|| format!("set token_file or {TOKEN_ENV}"))?,
+        };
+        let token = prelude::parse_token_hex(&token_text).map_err(anyhow::Error::msg)?;
+
+        let mut keys = HashMap::new();
+        let mut key_hosts = Vec::new();
+        for spec in &config.keys {
+            let host = spec.host.trim_end_matches('.').to_ascii_lowercase();
+            let key = load_key(spec)?;
+            key_hosts.push((host.clone(), key.is_some()));
+            if let Some(key) = key {
+                keys.insert(host, key);
+            }
         }
-        pub fn decide(&self, _initial: &[u8]) -> Verdict {
-            Verdict {
-                verdict: Decision::Deny,
-                host: None,
-                source: None,
-                reason: "stub",
+        let allow_text = std::fs::read_to_string(&config.allow_file)
+            .with_context(|| format!("read allow list {}", config.allow_file.display()))?;
+        let policy = Policy::parse(&allow_text, &key_hosts).map_err(anyhow::Error::msg)?;
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let ca = ca::GuardCa::load_or_create(&config.ca_cert, &config.ca_key, provider.clone())?;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        if let Some(path) = &config.upstream_roots {
+            for cert in CertificateDer::pem_file_iter(path)
+                .with_context(|| format!("read upstream roots {}", path.display()))?
+            {
+                roots.add(cert?)?;
+            }
+        }
+        let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+        let log = Logger::open(&config.log_file)
+            .with_context(|| format!("open log {}", config.log_file.display()))?;
+        Ok(Arc::new(Self {
+            token,
+            policy,
+            keys,
+            log,
+            ca,
+            client_tls: Arc::new(client_tls),
+            upstream_override: config.upstream_override.clone(),
+        }))
+    }
+
+    /// Answer decider connections on `listener` until the task is dropped.
+    pub async fn serve(self: Arc<Self>, listener: TcpListener) {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    tokio::spawn(self.clone().handle(stream));
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
             }
         }
     }
-}
-pub struct Guard;
-impl Guard {
-    pub fn from_config(_c: &config::Config) -> anyhow::Result<std::sync::Arc<Guard>> {
-        Ok(std::sync::Arc::new(Guard))
+
+    async fn handle(self: Arc<Self>, stream: TcpStream) {
+        let Ok((mut stream, flow)) = prelude::read(stream, self.token, PRELUDE_TIMEOUT).await
+        else {
+            return;
+        };
+        let flow = match flow {
+            Ok(flow) => flow,
+            Err(reason) => {
+                self.log.write(Record {
+                    event: "decision",
+                    verdict: Some("deny"),
+                    reason: Some(reason),
+                    ..Record::default()
+                });
+                let _ = stream.write_all(&[Decision::Deny as u8]).await;
+                return;
+            }
+        };
+        let verdict = self.policy.decide(&flow.initial_bytes);
+        self.log.write(Record {
+            event: "decision",
+            machine_id: Some(flow.machine_id.clone()),
+            parent_id: Some(flow.parent_id.clone()),
+            dest: Some(flow.destination.to_string()),
+            host: verdict.host.clone(),
+            host_source: verdict.source.map(|s| s.as_str()),
+            verdict: Some(decision_name(verdict.verdict)),
+            reason: Some(verdict.reason),
+            ..Record::default()
+        });
+        if stream.write_all(&[verdict.verdict as u8]).await.is_err() {
+            return;
+        }
+        if let (Decision::Redirect, Some(host)) = (verdict.verdict, verdict.host) {
+            proxy::serve(self, stream, flow, host).await;
+        }
     }
-    pub async fn serve(self: std::sync::Arc<Self>, _l: tokio::net::TcpListener) {}
+}
+
+/// The header value for a key-bound host, or `None` when its key is not set.
+fn load_key(spec: &KeySpec) -> anyhow::Result<Option<BoundKey>> {
+    let header = HeaderName::from_bytes(spec.header.as_bytes())
+        .with_context(|| format!("bad header name for {}", spec.host))?;
+    let raw = match (&spec.file, &spec.env) {
+        (Some(path), _) => std::fs::read_to_string(path).ok(),
+        (None, Some(name)) => std::env::var(name).ok(),
+        (None, None) => bail!("key for {} needs env or file", spec.host),
+    };
+    let Some(raw) = raw.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) else {
+        return Ok(None);
+    };
+    let mut value = HeaderValue::from_str(&format!("{}{raw}", spec.prefix))
+        .with_context(|| format!("the key for {} is not a valid header value", spec.host))?;
+    value.set_sensitive(true);
+    Ok(Some(BoundKey { header, value }))
+}
+
+/// Bind the decider on loopback and serve forever.
+pub async fn run(config: Config) -> anyhow::Result<()> {
+    if !config.listen.ip().is_loopback() {
+        bail!("listen must be a loopback address; smolvm requires it");
+    }
+    let guard = Guard::from_config(&config)?;
+    let listener = TcpListener::bind(config.listen)
+        .await
+        .with_context(|| format!("bind {}", config.listen))?;
+    eprintln!(
+        "smolvm-guard: deciding on {}; guest CA {}; log {}",
+        listener.local_addr()?,
+        config.ca_cert.display(),
+        config.log_file.display()
+    );
+    guard.serve(listener).await;
+    Ok(())
 }
