@@ -57,6 +57,10 @@ env = "ANTHROPIC_API_KEY"        # or file = "anthropic.key"
 When a key is not set, flows to its host are denied with the reason
 `key_unavailable`.
 
+`allow.example.txt` is a template allow list for common build, package and
+agent hosts. Copy it to `allow.txt` and remove the hosts that you do not use;
+`tests/allow_example.rs` checks that each line parses.
+
 Start the machine with every TCP flow sent to the guard. Give the guest the
 guard CA (`ca.pem`) so that it trusts the guard certificates:
 

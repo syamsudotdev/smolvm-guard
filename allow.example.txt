@@ -1,0 +1,57 @@
+# Template allow list for smolvm-guard (syntax: README.md and src/policy.rs).
+# host = exact; *.suffix = subdomains only (not the bare domain); a.b.c.d/n = CIDR for flows without a name.
+# Source: read-only scan of the user's projects (2026-12-08). Copy to allow.txt and trim to what you use.
+
+# --- base / code hosting ---
+github.com
+api.github.com
+*.githubusercontent.com          # release assets, raw scripts, Homebrew bottles (host varies per asset)
+# NOTE: a git remote over SSH (git@github.com, port 22, no SNI) is denied. Use an https remote,
+#       or add GitHub's git CIDRs from https://api.github.com/meta.
+
+# --- android / gradle ---
+services.gradle.org              # Gradle distribution
+downloads.gradle.org             # redirect target of services.gradle.org (verify)
+repo.maven.apache.org            # mavenCentral()
+dl.google.com                    # google() Maven + Android SDK, emulator, system images
+maven.google.com                 # google() declared host
+plugins.gradle.org               # gradlePluginPortal()
+plugins-artifacts.gradle.org     # plugin JAR redirect target (verify)
+jitpack.io
+artifact.bytedance.com           # TikTok Open SDK
+api.foojay.io                    # JDK provisioning; the JDK download host itself is Unknown
+
+# --- js ---
+registry.npmjs.org
+cdn.playwright.dev               # playwright install
+
+# --- rust ---
+index.crates.io
+static.crates.io
+static.rust-lang.org
+
+# --- ios tooling (on Linux only partly relevant) ---
+formulae.brew.sh
+ghcr.io
+brew.sh
+download.swift.org
+
+# --- agents / MCP ---
+api.anthropic.com                # key-bound in the guard
+api.openai.com                   # key-bound in the guard; only if you use it
+api.figma.com                    # figma MCP
+mcp.context7.com
+mcp.grep.app
+
+# --- optional: enable only when needed ---
+# api.deepseek.com               # DeepSeek API, for projects that call it
+# downloads.claude.ai            # Claude Code installer
+# mcp.atlassian.com              # remote Atlassian MCP (Freehand cannot use it: OAuth)
+# *.googleapis.com               # only for the Firebase MCP
+# pypi.org                       # no Python project found today
+# files.pythonhosted.org
+# App backend hosts: add them only for e2e flows that need them.
+
+# --- will NOT work through the guard ---
+# An internal company build cache on a private address is denied (plain http, private DNS);
+# local builds then run without the remote cache.
