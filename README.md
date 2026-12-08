@@ -52,6 +52,9 @@ ca_key = "ca-key.pem"            # mode 0600; never give it to the guest
 host = "api.anthropic.com"
 header = "x-api-key"
 env = "ANTHROPIC_API_KEY"        # or file = "anthropic.key"
+# Optional per key: format = "raw" (prefix + key, the default) or "basic"
+# (Basic base64(user:key), needs user = ...), and paths = ["/prefix/", ...]
+# to allow the key on those path prefixes only (403 and a log line otherwise).
 ```
 
 When a key is not set, flows to its host are denied with the reason
@@ -69,6 +72,72 @@ export SMOLVM_INTERCEPTOR_TOKEN=$(cat token)
 # machine egressRules: [{"transport":"tcp","action":"redirect"}]
 smolvm machine start --name worker --mediated-egress --egress-interceptor 127.0.0.1:43123
 ```
+
+## GitHub over https
+
+git over SSH has no SNI and the guard denies it. Use https remotes, and let
+the guard add a GitHub token on the host, so the VM holds no GitHub
+credential. Switch each remote in the guest checkout:
+
+```sh
+git remote set-url origin https://github.com/<owner>/<repo>.git
+```
+
+Header formats:
+
+- **git smart HTTP on `github.com`:** the token is the HTTP Basic password
+  ("enter your personal access token instead of a password",
+  <https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#using-a-personal-access-token-on-the-command-line>;
+  `https://x-access-token:TOKEN@github.com/owner/repo.git`,
+  <https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation>).
+  So the guard sends `Authorization: Basic base64(x-access-token:TOKEN)`
+  (RFC 7617).
+- **REST API on `api.github.com`:** `Authorization: Bearer TOKEN`
+  (<https://docs.github.com/en/rest/authentication/authenticating-to-the-rest-api>).
+
+```toml
+[[key]]
+host = "github.com"
+header = "authorization"
+format = "basic"
+user = "x-access-token"
+file = "github.token"            # mode 0600; or env = "GITHUB_TOKEN"
+paths = ["/<owner>/<repo>.git/"]
+
+[[key]]
+host = "api.github.com"
+header = "authorization"
+prefix = "Bearer "
+file = "github.token"
+paths = ["/repos/<owner>/<repo>/"]   # add "/graphql" only if gh needs it
+```
+
+Notes:
+
+- **Token:** create a fine-grained personal access token with **Only select
+  repositories** and the smallest permissions: Contents read (fetch) or
+  read and write (push); Metadata read is always included. Add Pull
+  requests or Issues only for `gh` commands that need them
+  (<https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token>,
+  <https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens>).
+  Save it with `install -m 600 /dev/null github.token`, then write the token
+  into that file.
+- **Path rule:** `paths` keeps the token on the listed repositories, even if
+  the token can reach more. Prefixes compare without case, because GitHub
+  owner and repository names are case-insensitive. Paths with `..`, `//` or
+  escaped `.`, `/` or `\` are refused. A key-bound host is always
+  terminated by the guard. So with `paths`, other `github.com` paths, such
+  as release downloads of other projects, get 403.
+- **Guest trust:** git uses the system bundle or `SSL_CERT_FILE` /
+  `GIT_SSL_CAINFO`. smolvm `--extra-ca-roots ca.pem` appends the guard CA to
+  `/run/smolvm/ca-bundle.pem` and sets those variables (smolvm
+  `docs/credential-substitution.md`, "Extra CA roots"). The smolvm docs do
+  not say whether this works with mediated egress (Unknown). Otherwise run
+  `git config --global http.sslCAInfo /path/to/guard-ca.pem` in the guest.
+- **gh:** `gh` sends no request without a token, so set a placeholder such
+  as `GH_TOKEN=guard-adds-the-token` in the guest. The guard replaces it.
+- **Large pushes:** request bodies stream to GitHub without buffering, and
+  the guard sets no size cap.
 
 ## Test
 

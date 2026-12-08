@@ -6,8 +6,10 @@
 github.com
 api.github.com
 *.githubusercontent.com          # release assets, raw scripts, Homebrew bottles (host varies per asset)
-# NOTE: a git remote over SSH (git@github.com, port 22, no SNI) is denied. Use an https remote,
-#       or add GitHub's git CIDRs from https://api.github.com/meta.
+# NOTE: git over SSH (git@github.com, port 22, no SNI) is denied. Use https remotes instead:
+#         git remote set-url origin https://github.com/<owner>/<repo>.git
+#       and bind github.com and api.github.com to a token in guard.toml ([[key]] with
+#       paths; README "GitHub over https"). The guard adds the token; the VM holds none.
 
 # --- android / gradle ---
 services.gradle.org              # Gradle distribution

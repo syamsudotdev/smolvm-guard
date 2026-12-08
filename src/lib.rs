@@ -17,6 +17,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use http::header::{HeaderName, HeaderValue};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
@@ -25,7 +27,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::config::{Config, KeySpec, TOKEN_ENV};
+use crate::config::{Config, KeyFormat, KeySpec, TOKEN_ENV};
 use crate::log::{Logger, Record};
 use crate::policy::{decision_name, Policy, Route};
 
@@ -39,6 +41,8 @@ const MAX_DECISIONS: usize = 64;
 struct BoundKey {
     header: HeaderName,
     value: HeaderValue,
+    /// Path prefixes the key may be used for; empty allows every path.
+    paths: Vec<String>,
 }
 
 pub struct Guard {
@@ -204,6 +208,19 @@ impl Guard {
 fn load_key(spec: &KeySpec) -> anyhow::Result<Option<BoundKey>> {
     let header = HeaderName::from_bytes(spec.header.as_bytes())
         .with_context(|| format!("bad header name for {}", spec.host))?;
+    for prefix in &spec.paths {
+        if !prefix.starts_with('/') || !prefix.ends_with('/') || !proxy::plain_path(prefix) {
+            bail!(
+                "path {prefix:?} for {} must start and end with / and hold no dot segment or escape",
+                spec.host
+            );
+        }
+    }
+    let user = match (spec.format, spec.user.as_deref()) {
+        (KeyFormat::Basic, Some(user)) if !user.is_empty() && !user.contains(':') => user,
+        (KeyFormat::Basic, _) => bail!("format basic for {} needs a user without ':'", spec.host),
+        (KeyFormat::Raw, _) => "",
+    };
     let raw = match (&spec.file, &spec.env) {
         (Some(path), _) => {
             if path.exists() {
@@ -217,10 +234,19 @@ fn load_key(spec: &KeySpec) -> anyhow::Result<Option<BoundKey>> {
     let Some(raw) = raw.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) else {
         return Ok(None);
     };
-    let mut value = HeaderValue::from_str(&format!("{}{raw}", spec.prefix))
+    let text = match spec.format {
+        KeyFormat::Raw => format!("{}{raw}", spec.prefix),
+        // RFC 7617 §2: "Basic " and base64 of user-id ":" password.
+        KeyFormat::Basic => format!("Basic {}", STANDARD.encode(format!("{user}:{raw}"))),
+    };
+    let mut value = HeaderValue::from_str(&text)
         .with_context(|| format!("the key for {} is not a valid header value", spec.host))?;
     value.set_sensitive(true);
-    Ok(Some(BoundKey { header, value }))
+    Ok(Some(BoundKey {
+        header,
+        value,
+        paths: spec.paths.clone(),
+    }))
 }
 
 /// Refuse a secret file that the group or others can read or write.

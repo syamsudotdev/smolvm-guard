@@ -98,6 +98,20 @@ async fn forward(
         reason: None,
         req_bytes: req_bytes.clone(),
     };
+    let refused = context.guard.keys.get(&context.host).is_some_and(|key| {
+        !key.paths.is_empty() && !path_allowed(request.uri().path(), &key.paths)
+    });
+    if refused {
+        entry.status = StatusCode::FORBIDDEN.as_u16();
+        entry.reason = Some("path_not_allowed");
+        entry.write("request", None);
+        let body = Full::new(Bytes::from_static(
+            b"smolvm-guard: this path is not allowed for the host key\n",
+        ));
+        let mut response = Response::new(Logged::new(Either::Right(body), entry));
+        *response.status_mut() = StatusCode::FORBIDDEN;
+        return Ok(response);
+    }
     match send_upstream(&context, request, req_bytes).await {
         Ok(response) => {
             let (mut parts, body) = response.into_parts();
@@ -181,6 +195,29 @@ async fn send_upstream(
         .map_err(|_| "upstream_http")
 }
 
+/// Whether `path` holds no dot segment, empty segment, backslash or escaped
+/// dot, slash or backslash, so a prefix check on it means what it says.
+pub(crate) fn plain_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let escaped = ["%2e", "%2f", "%5c"].iter().any(|e| lower.contains(e));
+    let segments = path.split('/').skip(1);
+    let odd = segments.clone().any(|s| s == "." || s == "..");
+    let empty = path.trim_end_matches('/').contains("//");
+    !escaped && !odd && !empty && !path.contains('\\')
+}
+
+/// Whether a key may be used for `path`: the path is plain and starts with a
+/// prefix (each ends with `/`), or equals one without its last `/`. GitHub
+/// owner and repository names are case-insensitive, so the match is too.
+fn path_allowed(path: &str, prefixes: &[String]) -> bool {
+    plain_path(path)
+        && prefixes.iter().any(|prefix| {
+            let starts = path.len() >= prefix.len()
+                && path.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes());
+            starts || path.eq_ignore_ascii_case(prefix.trim_end_matches('/'))
+        })
+}
+
 /// RFC 9110 §7.6.1: connection-specific fields are not forwarded.
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
     let named: Vec<HeaderName> = headers
@@ -202,6 +239,8 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
         "trailer",
         "transfer-encoding",
         "upgrade",
+        // The guard answered any 100-continue to the guest already.
+        "expect",
     ] {
         headers.remove(name);
     }

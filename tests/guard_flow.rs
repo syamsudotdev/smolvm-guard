@@ -15,10 +15,10 @@ use std::time::Duration;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use smolvm_guard::config::{Config, KeySpec};
+use smolvm_guard::config::{Config, KeyFormat, KeySpec};
 use smolvm_guard::Guard;
 use smolvm_protocol::mediated_egress::FlowPrelude;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -35,6 +35,11 @@ const GUEST_BEARER: &str = "guest-bearer-value";
 const BODY: &str = r#"{"prompt":"secret-prompt-body"}"#;
 const EVENTS: [&str; 3] = ["data: one\n\n", "data: two\n\n", "data: three\n\n"];
 const STEP: Duration = Duration::from_secs(5);
+const GITHUB_TOKEN: &str = "github_pat_TEST0token0value0123";
+/// `printf 'x-access-token:github_pat_TEST0token0value0123' | base64` (coreutils).
+const GITHUB_BASIC: &str = "Basic eC1hY2Nlc3MtdG9rZW46Z2l0aHViX3BhdF9URVNUMHRva2VuMHZhbHVlMDEyMw==";
+/// `printf 'guest:guest-secret' | base64`: a credential the guest sends itself.
+const GUEST_BASIC: &str = "Basic Z3Vlc3Q6Z3Vlc3Qtc2VjcmV0";
 
 struct Recorded {
     head: String,
@@ -180,6 +185,17 @@ struct Setup {
 /// `origins` maps allowed or key-bound names to the local address the guard
 /// must dial for them, as a host resolver would.
 async fn start_guard(upstream: Option<&Upstream>, origins: &[(&str, SocketAddr)]) -> Setup {
+    start_guard_with(upstream, origins, Vec::new(), None).await
+}
+
+/// `extra_keys` are added to the Anthropic key; `roots` is a PEM the guard
+/// trusts for upstreams. The directory holds `github.token` (0600).
+async fn start_guard_with(
+    upstream: Option<&Upstream>,
+    origins: &[(&str, SocketAddr)],
+    extra_keys: Vec<KeySpec>,
+    roots: Option<&str>,
+) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_path_buf();
     std::fs::write(path.join("token"), format!("{TOKEN_HEX}\n")).unwrap();
@@ -189,7 +205,8 @@ async fn start_guard(upstream: Option<&Upstream>, origins: &[(&str, SocketAddr)]
     )
     .unwrap();
     std::fs::write(path.join("anthropic.key"), format!("{REAL_KEY}\n")).unwrap();
-    for secret in ["token", "anthropic.key"] {
+    std::fs::write(path.join("github.token"), format!("{GITHUB_TOKEN}\n")).unwrap();
+    for secret in ["token", "anthropic.key", "github.token"] {
         std::fs::set_permissions(path.join(secret), std::fs::Permissions::from_mode(0o600))
             .unwrap();
     }
@@ -203,6 +220,20 @@ async fn start_guard(upstream: Option<&Upstream>, origins: &[(&str, SocketAddr)]
     for (name, addr) in origins {
         upstream_override.insert(name.to_string(), addr.to_string());
     }
+    if let Some(pem) = roots {
+        std::fs::write(path.join("origin-roots.pem"), pem).unwrap();
+        upstream_roots = Some(path.join("origin-roots.pem"));
+    }
+    let mut keys = vec![KeySpec {
+        host: "api.anthropic.com".to_string(),
+        header: "x-api-key".to_string(),
+        file: Some(path.join("anthropic.key")),
+        ..KeySpec::default()
+    }];
+    for mut key in extra_keys {
+        key.file = Some(path.join("github.token"));
+        keys.push(key);
+    }
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         token_file: Some(path.join("token")),
@@ -211,13 +242,7 @@ async fn start_guard(upstream: Option<&Upstream>, origins: &[(&str, SocketAddr)]
         ca_cert: path.join("ca.pem"),
         ca_key: path.join("ca-key.pem"),
         upstream_roots,
-        keys: vec![KeySpec {
-            host: "api.anthropic.com".to_string(),
-            header: "x-api-key".to_string(),
-            prefix: String::new(),
-            env: None,
-            file: Some(path.join("anthropic.key")),
-        }],
+        keys,
         upstream_override,
     };
     let guard = Guard::from_config(&config).unwrap();
@@ -236,12 +261,15 @@ async fn start_guard(upstream: Option<&Upstream>, origins: &[(&str, SocketAddr)]
 /// redirect relay the rest of the guest stream over the decider connection.
 /// On allow direct it dials the destination the guest asked for and sends
 /// the held bytes first, as smolvm does.
-async fn gateway(
+async fn gateway<S>(
     guard: SocketAddr,
     token: [u8; 32],
     destination: SocketAddr,
-    mut guest: DuplexStream,
-) -> std::io::Result<u8> {
+    mut guest: S,
+) -> std::io::Result<u8>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let mut initial = vec![0u8; 5];
     guest.read_exact(&mut initial).await?;
     let len = u16::from_be_bytes([initial[3], initial[4]]) as usize;
@@ -548,6 +576,7 @@ async fn secrets_readable_by_others_are_refused() {
                 prefix: String::new(),
                 env: None,
                 file: Some(config_dir.join("anthropic.key")),
+                ..KeySpec::default()
             }],
             upstream_override: BTreeMap::new(),
         };
@@ -670,4 +699,638 @@ async fn allowed_name_sent_to_another_ip_reaches_only_the_resolved_address() {
             ("resolved", origin.to_string().into()),
         ],
     );
+}
+
+/// The two GitHub keys of the README: git smart HTTP on github.com with
+/// Basic `x-access-token:TOKEN`, the REST API on api.github.com with Bearer,
+/// each limited to one example repository.
+fn github_keys() -> Vec<KeySpec> {
+    vec![
+        KeySpec {
+            host: "github.com".into(),
+            header: "authorization".into(),
+            format: KeyFormat::Basic,
+            user: Some("x-access-token".into()),
+            paths: vec!["/example-owner/example-repo.git/".into()],
+            ..KeySpec::default()
+        },
+        KeySpec {
+            host: "api.github.com".into(),
+            header: "authorization".into(),
+            prefix: "Bearer ".into(),
+            paths: vec!["/repos/example-owner/example-repo/".into()],
+            ..KeySpec::default()
+        },
+    ]
+}
+
+struct Seen {
+    head: String,
+    body_len: usize,
+}
+
+struct Origin {
+    addr: SocketAddr,
+    ca_pem: String,
+    seen: mpsc::UnboundedReceiver<Seen>,
+    /// One message when a request body passes 1 MiB.
+    progress: mpsc::UnboundedReceiver<()>,
+}
+
+/// A TLS origin for `names` that records each request head and body length,
+/// reports body progress, and answers 200 "ok".
+async fn start_recording_origin(names: &[&str]) -> Origin {
+    let (ca_params, ca_key, ca_pem) = test_ca("recording origin CA");
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(names.iter().map(|n| n.to_string()).collect::<Vec<_>>())
+        .unwrap()
+        .signed_by(&leaf_key, &issuer)
+        .unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![leaf.der().clone()],
+        PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes()).unwrap(),
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen_tx, seen) = mpsc::unbounded_channel();
+    let (progress_tx, progress) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let seen_tx = seen_tx.clone();
+            let progress_tx = progress_tx.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let end = read_until(&mut tls, &mut buf, b"\r\n\r\n").await + 4;
+                let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                let lower = head.to_ascii_lowercase();
+                let length: usize = lower
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map(|v| v.trim().parse().unwrap())
+                    .unwrap_or(0);
+                assert!(
+                    !lower.contains("transfer-encoding"),
+                    "test origin reads content-length bodies only"
+                );
+                let mut received = buf.len() - end;
+                let mut reported = false;
+                let mut chunk = vec![0u8; 256 * 1024];
+                while received < length {
+                    if !reported && received >= 1 << 20 {
+                        reported = true;
+                        let _ = progress_tx.send(());
+                    }
+                    let n = tls.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "body ended at {received} of {length}");
+                    received += n;
+                }
+                let _ = seen_tx.send(Seen {
+                    head,
+                    body_len: received,
+                });
+                let _ = tls
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    Origin {
+        addr,
+        ca_pem,
+        seen,
+        progress,
+    }
+}
+
+/// Send one request on a fresh guest flow to `sni`; return the response text.
+async fn guest_request(setup: &Setup, sni: &'static str, request: &str) -> String {
+    let (verdict, guest) = guest_flow(setup, TOKEN, sni, "140.82.121.4:443").await;
+    assert_eq!(verdict.unwrap(), 2, "{sni} must be terminated by the guard");
+    let mut tls = guest.await.unwrap().expect("guest trusts the guard CA");
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    read_until(&mut tls, &mut buf, b"\r\n\r\n").await;
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+fn authorization_values(head: &str) -> Vec<String> {
+    head.lines()
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .map(|(_, value)| value.trim().to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn github_keys_set_exact_headers_and_paths_limit_the_repository() {
+    let mut origin = start_recording_origin(&["github.com", "api.github.com"]).await;
+    let setup = start_guard_with(
+        None,
+        &[("github.com", origin.addr), ("api.github.com", origin.addr)],
+        github_keys(),
+        Some(&origin.ca_pem),
+    )
+    .await;
+
+    // git smart HTTP: Basic x-access-token, the guest's own credential removed.
+    let response = guest_request(
+        &setup,
+        "github.com",
+        &format!(
+            "GET /example-owner/example-repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\n\
+             Host: github.com\r\nAuthorization: {GUEST_BASIC}\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let seen = origin.seen.recv().await.unwrap();
+    assert_eq!(
+        authorization_values(&seen.head),
+        vec![GITHUB_BASIC.to_string()],
+        "{}",
+        seen.head
+    );
+
+    // REST API: Bearer.
+    let response = guest_request(
+        &setup,
+        "api.github.com",
+        "GET /repos/example-owner/example-repo/pulls HTTP/1.1\r\nHost: api.github.com\r\n\
+         Authorization: token guest-secret\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let seen = origin.seen.recv().await.unwrap();
+    let bearer = format!("Bearer {GITHUB_TOKEN}");
+    assert_eq!(
+        authorization_values(&seen.head),
+        vec![bearer],
+        "{}",
+        seen.head
+    );
+
+    // Other repositories, and tricks to reach them, are refused at the guard.
+    for path in [
+        "/other-owner/other-repo.git/info/refs?service=git-upload-pack",
+        "/example-owner/example-repo.git/../../other-owner/other-repo.git/info/refs",
+        "/example-owner/example-repo.git/%2e%2e/%2e%2e/other-owner/other-repo.git/info/refs",
+        "/example-owner/example-repo.gitx/info/refs",
+        "/example-owner/example-repo-evil.git/info/refs",
+    ] {
+        let response = guest_request(
+            &setup,
+            "github.com",
+            &format!("GET {path} HTTP/1.1\r\nHost: github.com\r\n\r\n"),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 403"), "{path}: {response}");
+    }
+    let response = guest_request(
+        &setup,
+        "api.github.com",
+        "GET /repos/other-owner/other-repo/pulls HTTP/1.1\r\nHost: api.github.com\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), origin.seen.recv())
+            .await
+            .is_err(),
+        "a refused path reached the origin"
+    );
+
+    let lines = log_lines(&setup.log, 8).await;
+    find(
+        &lines,
+        &[
+            ("event", "request".into()),
+            ("host", "github.com".into()),
+            ("path", "/other-owner/other-repo.git/info/refs".into()),
+            ("status", 403.into()),
+            ("reason", "path_not_allowed".into()),
+        ],
+    );
+    let raw = std::fs::read_to_string(&setup.log).unwrap();
+    for secret in [
+        GITHUB_TOKEN,
+        &GITHUB_BASIC[6..],
+        &GUEST_BASIC[6..],
+        "guest-secret",
+    ] {
+        assert!(!raw.contains(secret), "log contains {secret:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_64_mib_push_body_streams_through_the_guard() {
+    const SIZE: usize = 64 << 20;
+    let mut origin = start_recording_origin(&["github.com"]).await;
+    let setup = start_guard_with(
+        None,
+        &[("github.com", origin.addr)],
+        github_keys(),
+        Some(&origin.ca_pem),
+    )
+    .await;
+    let (verdict, guest) = guest_flow(&setup, TOKEN, "github.com", "140.82.121.4:443").await;
+    assert_eq!(verdict.unwrap(), 2);
+    let mut tls = guest.await.unwrap().unwrap();
+    tls.write_all(
+        format!(
+            "POST /example-owner/example-repo.git/git-receive-pack HTTP/1.1\r\nHost: github.com\r\n\
+             content-type: application/x-git-receive-pack-request\r\ncontent-length: {SIZE}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let block = vec![b'p'; 1 << 20];
+    // Send 2 MiB, then wait until the origin has more than 1 MiB: a guard that
+    // buffers the body would forward nothing before the last byte.
+    tls.write_all(&block).await.unwrap();
+    tls.write_all(&block).await.unwrap();
+    // tokio-rustls may hold the last records until a flush.
+    tls.flush().await.unwrap();
+    tokio::time::timeout(STEP, origin.progress.recv())
+        .await
+        .expect("the origin got no body bytes before the guest finished the body")
+        .unwrap();
+    for _ in 2..64 {
+        tls.write_all(&block).await.unwrap();
+    }
+    tls.flush().await.unwrap();
+    let mut buf = Vec::new();
+    read_until(&mut tls, &mut buf, b"\r\n\r\n").await;
+    assert!(
+        buf.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&buf)
+    );
+    let seen = origin.seen.recv().await.unwrap();
+    assert_eq!(seen.body_len, SIZE);
+    assert_eq!(
+        authorization_values(&seen.head),
+        vec![GITHUB_BASIC.to_string()]
+    );
+}
+
+#[tokio::test]
+async fn bad_key_paths_and_formats_are_refused() {
+    for (paths, format, user) in [
+        (
+            vec!["example-owner/example-repo.git/"],
+            KeyFormat::Raw,
+            None,
+        ),
+        (
+            vec!["/example-owner/example-repo.git"],
+            KeyFormat::Raw,
+            None,
+        ),
+        (vec!["/a/../b/"], KeyFormat::Raw, None),
+        (vec![], KeyFormat::Basic, None),
+    ] {
+        let setup = start_guard(None, &[]).await;
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token_file: Some(setup.dir.join("token")),
+            allow_file: setup.dir.join("allow.txt"),
+            log_file: setup.dir.join("guard.jsonl"),
+            ca_cert: setup.dir.join("ca.pem"),
+            ca_key: setup.dir.join("ca-key.pem"),
+            upstream_roots: None,
+            keys: vec![KeySpec {
+                host: "github.com".into(),
+                header: "authorization".into(),
+                file: Some(setup.dir.join("github.token")),
+                format,
+                user: user.clone(),
+                paths: paths.iter().map(|p| p.to_string()).collect(),
+                ..KeySpec::default()
+            }],
+            upstream_override: BTreeMap::new(),
+        };
+        assert!(
+            Guard::from_config(&config).is_err(),
+            "accepted paths {paths:?} format {format:?} user {user:?}"
+        );
+    }
+}
+
+/// `git http-backend` as a CGI program behind a TLS origin for github.com. It
+/// answers 401 unless the request carries `GITHUB_BASIC`, so git can only
+/// succeed with the key the guard adds.
+async fn start_git_origin(
+    root: PathBuf,
+) -> (SocketAddr, String, Arc<std::sync::Mutex<Vec<String>>>) {
+    use http_body_util::{BodyExt, Full};
+    let (ca_params, ca_key, ca_pem) = test_ca("git origin CA");
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec!["github.com".to_string()])
+        .unwrap()
+        .signed_by(&leaf_key, &issuer)
+        .unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![leaf.der().clone()],
+        PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes()).unwrap(),
+    )
+    .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_out = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let root = root.clone();
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let service = hyper::service::service_fn(
+                    move |request: http::Request<hyper::body::Incoming>| {
+                        let root = root.clone();
+                        let seen = seen.clone();
+                        async move {
+                            let (parts, body) = request.into_parts();
+                            let auth = parts
+                                .headers
+                                .get_all("authorization")
+                                .iter()
+                                .map(|v| v.to_str().unwrap_or("?").to_string())
+                                .collect::<Vec<_>>()
+                                .join(" | ");
+                            seen.lock().unwrap().push(auth.clone());
+                            if auth != GITHUB_BASIC {
+                                let mut response = http::Response::new(Full::new(
+                                    bytes::Bytes::from_static(b"no"),
+                                ));
+                                *response.status_mut() = http::StatusCode::UNAUTHORIZED;
+                                response.headers_mut().insert(
+                                    "www-authenticate",
+                                    "Basic realm=\"test\"".parse().unwrap(),
+                                );
+                                return Ok::<_, std::convert::Infallible>(response);
+                            }
+                            let body = body.collect().await.unwrap().to_bytes();
+                            let header = |name: &str| {
+                                parts
+                                    .headers
+                                    .get(name)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_string()
+                            };
+                            let mut child = tokio::process::Command::new("git")
+                                .arg("http-backend")
+                                .env("GIT_PROJECT_ROOT", &root)
+                                .env("GIT_HTTP_EXPORT_ALL", "1")
+                                .env("REMOTE_USER", "tester")
+                                .env("REMOTE_ADDR", "127.0.0.1")
+                                .env("REQUEST_METHOD", parts.method.as_str())
+                                .env("PATH_INFO", parts.uri.path())
+                                .env("QUERY_STRING", parts.uri.query().unwrap_or(""))
+                                .env("CONTENT_TYPE", header("content-type"))
+                                .env("CONTENT_LENGTH", body.len().to_string())
+                                .env("HTTP_CONTENT_ENCODING", header("content-encoding"))
+                                .env("GIT_PROTOCOL", header("git-protocol"))
+                                .stdin(std::process::Stdio::piped())
+                                .stdout(std::process::Stdio::piped())
+                                .spawn()
+                                .unwrap();
+                            let mut stdin = child.stdin.take().unwrap();
+                            stdin.write_all(&body).await.unwrap();
+                            drop(stdin);
+                            let output = child.wait_with_output().await.unwrap();
+                            let raw = output.stdout;
+                            let split = raw
+                                .windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                                .map(|i| (i, 4))
+                                .or_else(|| {
+                                    raw.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2))
+                                })
+                                .expect("CGI header end");
+                            let mut response = http::Response::new(Full::new(
+                                bytes::Bytes::copy_from_slice(&raw[split.0 + split.1..]),
+                            ));
+                            for line in String::from_utf8_lossy(&raw[..split.0]).lines() {
+                                let Some((name, value)) = line.split_once(':') else {
+                                    continue;
+                                };
+                                if name.eq_ignore_ascii_case("status") {
+                                    let code: u16 = value.trim()[..3].parse().unwrap();
+                                    *response.status_mut() =
+                                        http::StatusCode::from_u16(code).unwrap();
+                                } else {
+                                    response.headers_mut().append(
+                                        http::header::HeaderName::from_bytes(
+                                            name.trim().as_bytes(),
+                                        )
+                                        .unwrap(),
+                                        value.trim().parse().unwrap(),
+                                    );
+                                }
+                            }
+                            Ok(response)
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+    (addr, ca_pem, seen_out)
+}
+
+/// Run git with no credential of its own; return (success, stderr).
+async fn git(dir: &Path, home: &Path, args: &[&str]) -> (bool, String) {
+    let output = tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "/bin/false")
+        .env_remove("GIT_DIR")
+        .output()
+        .await
+        .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_git_clones_and_pushes_through_the_guard_without_a_client_token() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("srv");
+    let home = work.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(root.join("example-owner")).unwrap();
+    let bare = root.join("example-owner/example-repo.git");
+    let w = work.path();
+    for args in [
+        vec!["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
+        vec![
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "config",
+            "http.receivepack",
+            "true",
+        ],
+        vec!["init", "-q", "-b", "main", "seed"],
+        vec![
+            "-C",
+            "seed",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "seed",
+        ],
+        vec!["-C", "seed", "push", "-q", bare.to_str().unwrap(), "main"],
+    ] {
+        let (ok, err) = git(w, &home, &args).await;
+        assert!(ok, "git {args:?}: {err}");
+    }
+
+    let (origin, origin_ca, seen) = start_git_origin(root).await;
+    let setup = start_guard_with(
+        None,
+        &[("github.com", origin)],
+        github_keys(),
+        Some(&origin_ca),
+    )
+    .await;
+    // The smolvm gateway: git connects here as if to github.com:443.
+    let gateway_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw = gateway_listener.local_addr().unwrap();
+    let guard = setup.guard;
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = gateway_listener.accept().await {
+            tokio::spawn(gateway(
+                guard,
+                TOKEN,
+                "140.82.121.3:443".parse().unwrap(),
+                tcp,
+            ));
+        }
+    });
+    let ca = setup.dir.join("ca.pem");
+    let ca_opt = format!("http.sslCAInfo={}", ca.display());
+    let resolve = format!("http.curloptResolve=github.com:{}:127.0.0.1", gw.port());
+    let url = format!(
+        "https://github.com:{}/example-owner/example-repo.git",
+        gw.port()
+    );
+    let with = |args: &[&str]| -> Vec<String> {
+        let mut all = vec![
+            "-c".to_string(),
+            ca_opt.clone(),
+            "-c".into(),
+            resolve.clone(),
+            "-c".into(),
+            "credential.helper=".into(),
+        ];
+        all.extend(args.iter().map(|a| a.to_string()));
+        all
+    };
+    let run = |args: Vec<String>| {
+        let home = home.clone();
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            git(w, &home, &args).await
+        }
+    };
+
+    let (ok, err) = run(with(&["clone", "-q", &url, "clone"])).await;
+    assert!(ok, "clone through the guard failed: {err}");
+    let (ok, err) = run(with(&[
+        "-C",
+        "clone",
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "from the guest",
+    ]))
+    .await;
+    assert!(ok, "{err}");
+    let (ok, err) = run(with(&["-C", "clone", "push", "-q", "origin", "main"])).await;
+    assert!(ok, "push through the guard failed: {err}");
+    let log = std::process::Command::new("git")
+        .args([
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "log",
+            "-1",
+            "--format=%s",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&log.stdout).trim(),
+        "from the guest"
+    );
+
+    let other = format!(
+        "https://github.com:{}/other-owner/other-repo.git",
+        gw.port()
+    );
+    let (ok, _) = run(with(&["ls-remote", &other])).await;
+    assert!(!ok, "another repository was reachable with the key");
+
+    let auths = seen.lock().unwrap().clone();
+    assert!(auths.len() >= 3, "{auths:?}");
+    assert!(auths.iter().all(|a| a == GITHUB_BASIC), "{auths:?}");
+    let lines = log_lines(&setup.log, 1).await;
+    find(
+        &lines,
+        &[
+            ("event", "request".into()),
+            ("path", "/other-owner/other-repo.git/info/refs".into()),
+            ("reason", "path_not_allowed".into()),
+        ],
+    );
+    let raw = std::fs::read_to_string(&setup.log).unwrap();
+    assert!(!raw.contains(GITHUB_TOKEN) && !raw.contains(&GITHUB_BASIC[6..]));
 }

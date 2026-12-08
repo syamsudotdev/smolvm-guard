@@ -39,7 +39,7 @@ pub struct Config {
 }
 
 /// A host whose requests get a header the guard sets from a host-side key.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeySpec {
     pub host: String,
@@ -50,6 +50,25 @@ pub struct KeySpec {
     /// Environment variable with the key; used when `file` is not set.
     pub env: Option<String>,
     pub file: Option<PathBuf>,
+    /// How the key becomes the header value.
+    #[serde(default)]
+    pub format: KeyFormat,
+    /// User name for `format = "basic"`.
+    pub user: Option<String>,
+    /// Path prefixes the key may be used for; empty allows every path.
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+/// How a key becomes a header value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyFormat {
+    /// `prefix` followed by the key.
+    #[default]
+    Raw,
+    /// `Basic ` and base64 of `user:key` (RFC 7617).
+    Basic,
 }
 
 fn default_listen() -> SocketAddr {
@@ -63,14 +82,14 @@ pub fn default_keys() -> Vec<KeySpec> {
             header: "x-api-key".into(),
             prefix: String::new(),
             env: Some("ANTHROPIC_API_KEY".into()),
-            file: None,
+            ..KeySpec::default()
         },
         KeySpec {
             host: "api.openai.com".into(),
             header: "authorization".into(),
             prefix: "Bearer ".into(),
             env: Some("OPENAI_API_KEY".into()),
-            file: None,
+            ..KeySpec::default()
         },
     ]
 }
