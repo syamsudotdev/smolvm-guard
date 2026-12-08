@@ -270,17 +270,19 @@ if grep -q -e "$guest_key" -e guest-bearer "$work/upstream.txt"; then fail 'a gu
 pass 'upstream got the host key and no guest credential'
 
 # 9. Guard log: every decision, the request, and no secret.
-for _ in $(seq 50); do grep -q '"event":"request"' "$log" 2>/dev/null && break; sleep 0.1; done
+for _ in $(seq 50); do grep -q '"event":"request_end"' "$log" 2>/dev/null && break; sleep 0.1; done
 line() { jq -c "select($1)" "$log" | sed -n 1p; }
 [[ -n $(line ".verdict == \"allow\" and .host == \"example.com\" and .machine_id == \"$machine_id\"") ]] || fail "no allow line: $(cat "$log")"
 [[ -n $(line '.verdict == "deny" and .host == "example.org" and .reason == "not_allowed"') ]] || fail "no deny line: $(cat "$log")"
 [[ -n $(line '.verdict == "redirect" and .host == "api.anthropic.com"') ]] || fail "no redirect line: $(cat "$log")"
-[[ -n $(line '.event == "request" and .method == "POST" and .path == "/v1/messages" and .status == 200 and .resp_bytes > 0') ]] \
+[[ -n $(line '.event == "request" and .method == "POST" and .path == "/v1/messages" and .status == 200') ]] \
   || fail "no request line: $(cat "$log")"
+[[ -n $(line '.event == "request_end" and .status == 200 and .req_bytes > 0 and .resp_bytes > 0') ]] \
+  || fail "no request_end line: $(cat "$log")"
 for secret in "$fake_key" "$guest_key" guest-bearer "$marker" beta=true; do
   if grep -qF -- "$secret" "$log"; then fail "guard log contains $secret"; fi
 done
-pass 'guard log has allow, deny, redirect and request lines and no secret'
+pass 'guard log has allow, deny, redirect, request and request_end lines and no secret'
 
 echo
 echo "guard log ($log):"

@@ -15,7 +15,9 @@ program does both jobs:
   `authorization`, `proxy-authorization` and `x-api-key` headers that the guest
   sent and sets the bound key. Then it forwards HTTP/1.1 to the real upstream
   over verified TLS (webpki roots) and streams the response without buffering.
-- It writes one JSONL line for each decision and for each redirected request.
+- It writes one JSONL line for each decision. For each redirected request it
+  writes `request` when the response head arrives and `request_end` with the
+  byte counts when the body ends.
   A line never holds a key, a header value, a query string or a body.
 
 The prelude, SNI and host-pattern code comes from the `smolvm-protocol` crate,
@@ -30,7 +32,7 @@ target/release/smolvm-guard guard.toml
 
 ```toml
 listen = "127.0.0.1:43123"      # loopback only
-token_file = "token"             # 64 hex digits; else SMOLVM_INTERCEPTOR_TOKEN
+token_file = "token"             # 64 hex digits, mode 0600; else SMOLVM_INTERCEPTOR_TOKEN
 allow_file = "allow.txt"         # one host or *.suffix per line, # comments
 log_file = "guard.jsonl"
 ca_cert = "ca.pem"               # created with ca_key when both are missing
@@ -73,6 +75,7 @@ scripts/smolvm-guard-e2e.sh                  # real smolvm 1.40.6 VM; needs /dev
   send an allowed SNI to another IP.
 - The guard CA has no name constraints.
 - Each redirected request opens a new upstream connection.
+- Log writes are synchronous. A slow disk slows every decision.
 - HTTP/2 to the guest and WebSocket upgrades are not supported. The guard
   offers HTTP/1.1 only.
 - The smolvm docs do not say whether `--extra-ca-roots` works with mediated

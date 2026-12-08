@@ -22,6 +22,7 @@ use rustls::pki_types::CertificateDer;
 use smolvm_protocol::mediated_egress::{Decision, TOKEN_LEN};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config::{Config, KeySpec, TOKEN_ENV};
 use crate::log::{Logger, Record};
@@ -30,6 +31,9 @@ use crate::policy::{decision_name, Policy};
 /// smolvm holds a flow at most 100 ms before it asks; this bounds a stalled
 /// or hostile local peer.
 const PRELUDE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Flows read and decided at one time. Each holds a blocking thread while it
+/// reads its prelude; past the cap a flow is dropped, which smolvm denies.
+const MAX_DECISIONS: usize = 64;
 
 struct BoundKey {
     header: HeaderName,
@@ -44,13 +48,17 @@ pub struct Guard {
     ca: ca::GuardCa,
     client_tls: Arc<rustls::ClientConfig>,
     upstream_override: BTreeMap<String, String>,
+    decisions: Arc<Semaphore>,
 }
 
 impl Guard {
     pub fn from_config(config: &Config) -> anyhow::Result<Arc<Self>> {
         let token_text = match &config.token_file {
-            Some(path) => std::fs::read_to_string(path)
-                .with_context(|| format!("read token {}", path.display()))?,
+            Some(path) => {
+                ensure_private(path)?;
+                std::fs::read_to_string(path)
+                    .with_context(|| format!("read token {}", path.display()))?
+            }
             None => std::env::var(TOKEN_ENV)
                 .with_context(|| format!("set token_file or {TOKEN_ENV}"))?,
         };
@@ -97,6 +105,7 @@ impl Guard {
             ca,
             client_tls: Arc::new(client_tls),
             upstream_override: config.upstream_override.clone(),
+            decisions: Arc::new(Semaphore::new(MAX_DECISIONS)),
         }))
     }
 
@@ -105,14 +114,17 @@ impl Guard {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
-                    tokio::spawn(self.clone().handle(stream));
+                    let Ok(permit) = self.decisions.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    tokio::spawn(self.clone().handle(stream, permit));
                 }
                 Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
             }
         }
     }
 
-    async fn handle(self: Arc<Self>, stream: TcpStream) {
+    async fn handle(self: Arc<Self>, stream: TcpStream, permit: OwnedSemaphorePermit) {
         let Ok((mut stream, flow)) = prelude::read(stream, self.token, PRELUDE_TIMEOUT).await
         else {
             return;
@@ -145,6 +157,7 @@ impl Guard {
         if stream.write_all(&[verdict.verdict as u8]).await.is_err() {
             return;
         }
+        drop(permit);
         if let (Decision::Redirect, Some(host)) = (verdict.verdict, verdict.host) {
             proxy::serve(self, stream, flow, host).await;
         }
@@ -156,7 +169,12 @@ fn load_key(spec: &KeySpec) -> anyhow::Result<Option<BoundKey>> {
     let header = HeaderName::from_bytes(spec.header.as_bytes())
         .with_context(|| format!("bad header name for {}", spec.host))?;
     let raw = match (&spec.file, &spec.env) {
-        (Some(path), _) => std::fs::read_to_string(path).ok(),
+        (Some(path), _) => {
+            if path.exists() {
+                ensure_private(path)?;
+            }
+            std::fs::read_to_string(path).ok()
+        }
         (None, Some(name)) => std::env::var(name).ok(),
         (None, None) => bail!("key for {} needs env or file", spec.host),
     };
@@ -167,6 +185,23 @@ fn load_key(spec: &KeySpec) -> anyhow::Result<Option<BoundKey>> {
         .with_context(|| format!("the key for {} is not a valid header value", spec.host))?;
     value.set_sensitive(true);
     Ok(Some(BoundKey { header, value }))
+}
+
+/// Refuse a secret file that the group or others can read or write.
+pub(crate) fn ensure_private(path: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)
+        .with_context(|| format!("stat {}", path.display()))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        bail!(
+            "{} is open to the group or others (mode {:o}); chmod 600 it",
+            path.display(),
+            mode & 0o777
+        );
+    }
+    Ok(())
 }
 
 /// Bind the decider on loopback and serve forever.

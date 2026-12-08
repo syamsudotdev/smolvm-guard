@@ -14,8 +14,9 @@ use time::OffsetDateTime;
 #[derive(Debug, Default, Serialize)]
 pub struct Record {
     pub ts: String,
-    /// `decision` per flow, `request` per HTTP request on a redirected flow,
-    /// `redirect_error` when a redirected flow fails before a request.
+    /// `decision` per flow; `request` (at the response head) and
+    /// `request_end` (with byte counts) per HTTP request on a redirected
+    /// flow; `redirect_error` when a redirected flow fails before a request.
     pub event: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,

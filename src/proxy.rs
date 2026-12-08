@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -25,6 +26,10 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use crate::log::Record;
 use crate::prelude::Flow;
 use crate::Guard;
+
+/// Bounds on the guest TLS handshake and on reaching an upstream.
+const GUEST_TLS_TIMEOUT: Duration = Duration::from_secs(10);
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// What every log record of one redirected flow shares.
 struct FlowContext {
@@ -57,9 +62,10 @@ pub(crate) async fn serve(guard: Arc<Guard>, stream: TcpStream, flow: Flow, host
         prefix: Bytes::from(context.flow.initial_bytes.clone()),
         inner: stream,
     };
-    let tls = match TlsAcceptor::from(config).accept(stream).await {
-        Ok(tls) => tls,
-        Err(_) => return redirect_error(&context, "guest_tls_handshake"),
+    let accept = TlsAcceptor::from(config).accept(stream);
+    let tls = match tokio::time::timeout(GUEST_TLS_TIMEOUT, accept).await {
+        Ok(Ok(tls)) => tls,
+        _ => return redirect_error(&context, "guest_tls_handshake"),
     };
     let service = {
         let context = context.clone();
@@ -97,6 +103,7 @@ async fn forward(
             let (mut parts, body) = response.into_parts();
             strip_hop_by_hop(&mut parts.headers);
             entry.status = parts.status.as_u16();
+            entry.write("request", None);
             Ok(Response::from_parts(
                 parts,
                 Logged::new(Either::Left(body), entry),
@@ -105,6 +112,7 @@ async fn forward(
         Err(reason) => {
             entry.status = StatusCode::BAD_GATEWAY.as_u16();
             entry.reason = Some(reason);
+            entry.write("request", None);
             let body = Full::new(Bytes::from_static(
                 b"smolvm-guard: upstream request failed\n",
             ));
@@ -145,18 +153,23 @@ async fn send_upstream(
         .get(&context.host)
         .cloned()
         .unwrap_or_else(|| format!("{}:{}", context.host, context.flow.destination.port()));
-    let tcp = TcpStream::connect(address)
-        .await
-        .map_err(|_| "upstream_connect")?;
-    let _ = tcp.set_nodelay(true);
     let name = ServerName::try_from(context.host.clone()).map_err(|_| "bad_host")?;
-    let tls = TlsConnector::from(guard.client_tls.clone())
-        .connect(name, tcp)
+    let connect = async {
+        let tcp = TcpStream::connect(address)
+            .await
+            .map_err(|_| "upstream_connect")?;
+        let _ = tcp.set_nodelay(true);
+        let tls = TlsConnector::from(guard.client_tls.clone())
+            .connect(name, tcp)
+            .await
+            .map_err(|_| "upstream_tls")?;
+        hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .map_err(|_| "upstream_http")
+    };
+    let (mut sender, connection) = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, connect)
         .await
-        .map_err(|_| "upstream_tls")?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-        .await
-        .map_err(|_| "upstream_http")?;
+        .map_err(|_| "upstream_timeout")??;
     tokio::spawn(connection);
     let body = Counted {
         inner: body,
@@ -194,7 +207,9 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
-/// Logs one request when its response body is done or dropped.
+/// One request on a redirected flow: logged as `request` when the response
+/// head is known, and as `request_end` with byte counts when its body is done
+/// or dropped.
 struct RequestEntry {
     context: Arc<FlowContext>,
     method: String,
@@ -246,17 +261,24 @@ impl Body for Logged {
     }
 }
 
+impl RequestEntry {
+    fn write(&self, event: &'static str, resp_bytes: Option<u64>) {
+        let mut record = self.context.record(event);
+        record.method = Some(self.method.clone());
+        record.path = Some(self.path.clone());
+        record.status = Some(self.status);
+        record.reason = self.reason;
+        if let Some(resp_bytes) = resp_bytes {
+            record.req_bytes = Some(self.req_bytes.load(Ordering::Relaxed));
+            record.resp_bytes = Some(resp_bytes);
+        }
+        self.context.guard.log.write(record);
+    }
+}
+
 impl Drop for Logged {
     fn drop(&mut self) {
-        let entry = &self.entry;
-        let mut record = entry.context.record("request");
-        record.method = Some(entry.method.clone());
-        record.path = Some(entry.path.clone());
-        record.status = Some(entry.status);
-        record.reason = entry.reason;
-        record.req_bytes = Some(entry.req_bytes.load(Ordering::Relaxed));
-        record.resp_bytes = Some(self.resp_bytes);
-        entry.context.guard.log.write(record);
+        self.entry.write("request_end", Some(self.resp_bytes));
     }
 }
 

@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -181,6 +182,10 @@ async fn start_guard(upstream: Option<&Upstream>) -> Setup {
     std::fs::write(path.join("token"), format!("{TOKEN_HEX}\n")).unwrap();
     std::fs::write(path.join("allow.txt"), "github.com\n*.npmjs.org\n").unwrap();
     std::fs::write(path.join("anthropic.key"), format!("{REAL_KEY}\n")).unwrap();
+    for secret in ["token", "anthropic.key"] {
+        std::fs::set_permissions(path.join(secret), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
     let mut upstream_override = BTreeMap::new();
     let mut upstream_roots = None;
     if let Some(upstream) = upstream {
@@ -333,8 +338,8 @@ async fn redirect_sets_the_key_streams_sse_and_logs_no_secret() {
     assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
 
     let request = format!(
-        "POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\n\
-         x-api-key: {GUEST_KEY}\r\nauthorization: Bearer {GUEST_BEARER}\r\n\
+        "POST /v1/messages?beta=true HTTP/1.1\r\nHost: evil.example\r\n\
+         x-api-key: {GUEST_KEY}\r\nX-Api-Key: {GUEST_KEY}\r\nauthorization: Bearer {GUEST_BEARER}\r\n\
          content-type: application/json\r\ncontent-length: {}\r\n\r\n{BODY}",
         BODY.len()
     );
@@ -342,6 +347,18 @@ async fn redirect_sets_the_key_streams_sse_and_logs_no_secret() {
 
     let mut buf = Vec::new();
     read_until(&mut tls, &mut buf, b"data: one").await;
+    let open = log_lines(&setup.log, 2).await;
+    find(
+        &open,
+        &[
+            ("event", "request".into()),
+            ("machine_id", MACHINE_HEX.into()),
+            ("host", "api.anthropic.com".into()),
+            ("method", "POST".into()),
+            ("path", "/v1/messages".into()),
+            ("status", 200.into()),
+        ],
+    );
     upstream.gates.send(()).unwrap();
     read_until(&mut tls, &mut buf, b"data: two").await;
     upstream.gates.send(()).unwrap();
@@ -382,7 +399,7 @@ async fn redirect_sets_the_key_streams_sse_and_logs_no_secret() {
     assert!(head.contains("\r\nhost: api.anthropic.com\r\n"), "{head}");
     assert_eq!(seen.body, BODY.as_bytes());
 
-    let lines = log_lines(&setup.log, 2).await;
+    let lines = log_lines(&setup.log, 3).await;
     find(
         &lines,
         &[
@@ -398,7 +415,7 @@ async fn redirect_sets_the_key_streams_sse_and_logs_no_secret() {
     find(
         &lines,
         &[
-            ("event", "request".into()),
+            ("event", "request_end".into()),
             ("machine_id", MACHINE_HEX.into()),
             ("host", "api.anthropic.com".into()),
             ("method", "POST".into()),
@@ -466,10 +483,46 @@ async fn allow_deny_and_wrong_token_are_decided_and_logged() {
         );
     }
 
-    use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(setup.dir.join("ca-key.pem"))
         .unwrap()
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600, "guard CA key must be owner-only");
+}
+
+#[tokio::test]
+async fn secrets_readable_by_others_are_refused() {
+    for name in ["token", "anthropic.key", "ca-key.pem"] {
+        let setup = start_guard(None).await;
+        let config_dir = setup.dir.clone();
+        std::fs::set_permissions(
+            config_dir.join(name),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token_file: Some(config_dir.join("token")),
+            allow_file: config_dir.join("allow.txt"),
+            log_file: config_dir.join("guard.jsonl"),
+            ca_cert: config_dir.join("ca.pem"),
+            ca_key: config_dir.join("ca-key.pem"),
+            upstream_roots: None,
+            keys: vec![KeySpec {
+                host: "api.anthropic.com".to_string(),
+                header: "x-api-key".to_string(),
+                prefix: String::new(),
+                env: None,
+                file: Some(config_dir.join("anthropic.key")),
+            }],
+            upstream_override: BTreeMap::new(),
+        };
+        let error = Guard::from_config(&config).err().map(|e| format!("{e:#}"));
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("group or others")),
+            "{name} readable by others was accepted: {error:?}"
+        );
+    }
 }

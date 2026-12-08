@@ -20,7 +20,8 @@ use time::{Duration, OffsetDateTime};
 pub struct GuardCa {
     issuer: Issuer<'static, KeyPair>,
     provider: Arc<CryptoProvider>,
-    configs: Mutex<HashMap<String, Arc<ServerConfig>>>,
+    /// Per host: the config and when its leaf certificate expires.
+    configs: Mutex<HashMap<String, (Arc<ServerConfig>, OffsetDateTime)>>,
 }
 
 impl GuardCa {
@@ -33,6 +34,7 @@ impl GuardCa {
     ) -> anyhow::Result<Self> {
         let issuer = match (cert.exists(), key.exists()) {
             (true, true) => {
+                crate::ensure_private(key)?;
                 let key_pair = KeyPair::from_pem(&std::fs::read_to_string(key)?)
                     .with_context(|| format!("read CA key {}", key.display()))?;
                 Issuer::from_ca_cert_pem(&std::fs::read_to_string(cert)?, key_pair)
@@ -67,18 +69,21 @@ impl GuardCa {
         })
     }
 
-    /// A server config that presents a fresh certificate for `host` and
-    /// offers HTTP/1.1 only.
+    /// A server config that presents a certificate for `host` and offers
+    /// HTTP/1.1 only. A leaf is issued again one day before it expires.
     pub fn server_config(&self, host: &str) -> anyhow::Result<Arc<ServerConfig>> {
-        if let Some(config) = self.configs.lock().ok().and_then(|c| c.get(host).cloned()) {
-            return Ok(config);
+        let now = OffsetDateTime::now_utc();
+        let cached = self.configs.lock().ok().and_then(|c| c.get(host).cloned());
+        if let Some((config, not_after)) = cached {
+            if now + Duration::days(1) < not_after {
+                return Ok(config);
+            }
         }
         let key_pair = KeyPair::generate()?;
         let mut params = CertificateParams::new(vec![host.to_string()])?;
         params.distinguished_name.push(DnType::CommonName, host);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.use_authority_key_identifier_extension = true;
-        let now = OffsetDateTime::now_utc();
         params.not_before = now - Duration::days(1);
         params.not_after = now + Duration::days(30);
         let certificate = params.signed_by(&key_pair, &self.issuer)?;
@@ -90,7 +95,7 @@ impl GuardCa {
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let config = Arc::new(config);
         if let Ok(mut configs) = self.configs.lock() {
-            configs.insert(host.to_string(), config.clone());
+            configs.insert(host.to_string(), (config.clone(), params.not_after));
         }
         Ok(config)
     }
