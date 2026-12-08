@@ -1,0 +1,31 @@
+[package]
+name = "smolvm-guard"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Host egress guard for smolvm mediated egress: decide, log, and add API keys"
+publish = false
+
+[dependencies]
+anyhow = "=1.0.105"
+bytes = "=1.12.2"
+http = "=1.6.0"
+http-body = "=1.1.0"
+http-body-util = "=0.1.5"
+httparse = "=1.10.1"
+hyper = { version = "=1.13.1", features = ["client", "server", "http1"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "=1.16.0", features = ["std"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.157"
+smolvm-protocol = "=1.40.6"
+time = { version = "=0.3.55", features = ["formatting"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+webpki-roots = "=1.0.12"
+
+[dev-dependencies]
+tempfile = "=3.27.0"

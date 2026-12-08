@@ -1,0 +1,475 @@
+//! Integration: a fake smolvm gateway, a guest TLS client and a local fake TLS
+//! upstream around a real guard. The gateway side follows smolvm v1.40.6
+//! docs/mediated-egress.md lines 39-41: it holds one whole TLS record, sends it
+//! in a version 2 prelude, and on redirect keeps the decider connection as the
+//! data stream without replaying the held bytes.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use smolvm_guard::config::{Config, KeySpec};
+use smolvm_guard::Guard;
+use smolvm_protocol::mediated_egress::FlowPrelude;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, Mutex};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+const TOKEN: [u8; 32] = [0x42; 32];
+const TOKEN_HEX: &str = "4242424242424242424242424242424242424242424242424242424242424242";
+const MACHINE: [u8; 16] = [
+    0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+];
+const MACHINE_HEX: &str = "1032547698badcfe0123456789abcdef";
+const REAL_KEY: &str = "sk-test-REAL-KEY-7f3a9c";
+const GUEST_KEY: &str = "guest-placeholder-value";
+const GUEST_BEARER: &str = "guest-bearer-value";
+const BODY: &str = r#"{"prompt":"secret-prompt-body"}"#;
+const EVENTS: [&str; 3] = ["data: one\n\n", "data: two\n\n", "data: three\n\n"];
+const STEP: Duration = Duration::from_secs(5);
+
+struct Recorded {
+    head: String,
+    body: Vec<u8>,
+}
+
+struct Upstream {
+    addr: SocketAddr,
+    ca_pem: String,
+    requests: mpsc::UnboundedReceiver<Recorded>,
+    gates: mpsc::UnboundedSender<()>,
+}
+
+fn test_ca(name: &str) -> (CertificateParams, KeyPair, String) {
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.distinguished_name.push(DnType::CommonName, name);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let pem = params.self_signed(&key).unwrap().pem();
+    (params, key, pem)
+}
+
+/// TLS upstream for api.anthropic.com that records each request and streams
+/// three SSE events, waiting for a gate before the second and third.
+async fn start_upstream() -> Upstream {
+    let (ca_params, ca_key, ca_pem) = test_ca("fake upstream CA");
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec!["api.anthropic.com".to_string()])
+        .unwrap()
+        .signed_by(&leaf_key, &issuer)
+        .unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![leaf.der().clone()],
+        PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes()).unwrap(),
+    )
+    .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (record_tx, requests) = mpsc::unbounded_channel();
+    let (gates, gate_rx) = mpsc::unbounded_channel::<()>();
+    let gate_rx = Arc::new(Mutex::new(gate_rx));
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            let record_tx = record_tx.clone();
+            let gate_rx = gate_rx.clone();
+            tokio::spawn(async move {
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                let mut buf = Vec::new();
+                let end = read_until(&mut tls, &mut buf, b"\r\n\r\n").await + 4;
+                let head = String::from_utf8(buf[..end].to_vec()).unwrap();
+                let length = head
+                    .lines()
+                    .find_map(|l| {
+                        let (name, value) = l.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                let mut body = buf[end..].to_vec();
+                while body.len() < length {
+                    let mut chunk = [0u8; 1024];
+                    let n = tls.read(&mut chunk).await.unwrap();
+                    body.extend_from_slice(&chunk[..n]);
+                }
+                record_tx.send(Recorded { head, body }).unwrap();
+                tls.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                      transfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                for (i, event) in EVENTS.iter().enumerate() {
+                    if i > 0 {
+                        gate_rx.lock().await.recv().await.unwrap();
+                    }
+                    let chunk = format!("{:x}\r\n{event}\r\n", event.len());
+                    tls.write_all(chunk.as_bytes()).await.unwrap();
+                    tls.flush().await.unwrap();
+                }
+                tls.write_all(b"0\r\n\r\n").await.unwrap();
+                tls.flush().await.unwrap();
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    Upstream {
+        addr,
+        ca_pem,
+        requests,
+        gates,
+    }
+}
+
+/// Read until `needle` appears; return its start. Fails the test after STEP.
+async fn read_until<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    needle: &[u8],
+) -> usize {
+    tokio::time::timeout(STEP, async {
+        loop {
+            if let Some(at) = buf.windows(needle.len()).position(|w| w == needle) {
+                return at;
+            }
+            let mut chunk = [0u8; 4096];
+            let n = reader.read(&mut chunk).await.unwrap();
+            assert!(
+                n > 0,
+                "stream ended before {:?}",
+                String::from_utf8_lossy(needle)
+            );
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for {:?}",
+            String::from_utf8_lossy(needle)
+        )
+    })
+}
+
+struct Setup {
+    _dir: tempfile::TempDir,
+    dir: PathBuf,
+    guard: SocketAddr,
+    log: PathBuf,
+}
+
+async fn start_guard(upstream: Option<&Upstream>) -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    std::fs::write(path.join("token"), format!("{TOKEN_HEX}\n")).unwrap();
+    std::fs::write(path.join("allow.txt"), "github.com\n*.npmjs.org\n").unwrap();
+    std::fs::write(path.join("anthropic.key"), format!("{REAL_KEY}\n")).unwrap();
+    let mut upstream_override = BTreeMap::new();
+    let mut upstream_roots = None;
+    if let Some(upstream) = upstream {
+        std::fs::write(path.join("upstream-ca.pem"), &upstream.ca_pem).unwrap();
+        upstream_roots = Some(path.join("upstream-ca.pem"));
+        upstream_override.insert("api.anthropic.com".to_string(), upstream.addr.to_string());
+    }
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        token_file: Some(path.join("token")),
+        allow_file: path.join("allow.txt"),
+        log_file: path.join("guard.jsonl"),
+        ca_cert: path.join("ca.pem"),
+        ca_key: path.join("ca-key.pem"),
+        upstream_roots,
+        keys: vec![KeySpec {
+            host: "api.anthropic.com".to_string(),
+            header: "x-api-key".to_string(),
+            prefix: String::new(),
+            env: None,
+            file: Some(path.join("anthropic.key")),
+        }],
+        upstream_override,
+    };
+    let guard = Guard::from_config(&config).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(guard.serve(listener));
+    Setup {
+        log: path.join("guard.jsonl"),
+        dir: path,
+        _dir: dir,
+        guard: addr,
+    }
+}
+
+/// The smolvm gateway: hold one whole TLS record, ask the decider, and on
+/// redirect relay the rest of the guest stream over the decider connection.
+async fn gateway(
+    guard: SocketAddr,
+    token: [u8; 32],
+    destination: SocketAddr,
+    mut guest: DuplexStream,
+) -> std::io::Result<u8> {
+    let mut initial = vec![0u8; 5];
+    guest.read_exact(&mut initial).await?;
+    let len = u16::from_be_bytes([initial[3], initial[4]]) as usize;
+    initial.resize(5 + len, 0);
+    guest.read_exact(&mut initial[5..]).await?;
+    let prelude = FlowPrelude {
+        machine_id: MACHINE,
+        parent_id: [0; 16],
+        destination,
+        initial_bytes: initial,
+    };
+    let mut bytes = Vec::new();
+    prelude.write_to(&mut bytes, &token)?;
+    let mut decider = TcpStream::connect(guard).await?;
+    decider.write_all(&bytes).await?;
+    let mut verdict = [0u8; 1];
+    decider.read_exact(&mut verdict).await?;
+    if verdict[0] == 2 {
+        tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut guest, &mut decider).await;
+        });
+    }
+    Ok(verdict[0])
+}
+
+fn guest_connector(dir: &Path) -> TlsConnector {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(dir.join("ca.pem")).unwrap() {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    TlsConnector::from(Arc::new(config))
+}
+
+/// Open a guest TLS flow to `sni` through the gateway; return the verdict and
+/// the guest's TLS stream when the guard redirected it.
+async fn guest_flow(
+    setup: &Setup,
+    token: [u8; 32],
+    sni: &'static str,
+    destination: &str,
+) -> (
+    std::io::Result<u8>,
+    tokio::task::JoinHandle<std::io::Result<tokio_rustls::client::TlsStream<DuplexStream>>>,
+) {
+    let (guest_end, gateway_end) = tokio::io::duplex(64 * 1024);
+    let connector = guest_connector(&setup.dir);
+    let guest = tokio::spawn(async move {
+        connector
+            .connect(ServerName::try_from(sni).unwrap(), guest_end)
+            .await
+    });
+    let verdict = gateway(
+        setup.guard,
+        token,
+        destination.parse().unwrap(),
+        gateway_end,
+    )
+    .await;
+    (verdict, guest)
+}
+
+async fn log_lines(log: &Path, wanted: usize) -> Vec<serde_json::Value> {
+    for _ in 0..100 {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("each log line is JSON"))
+            .collect();
+        if lines.len() >= wanted {
+            return lines;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!(
+        "log has fewer than {wanted} lines: {:?}",
+        std::fs::read_to_string(log)
+    );
+}
+
+fn find<'a>(
+    lines: &'a [serde_json::Value],
+    pairs: &[(&str, serde_json::Value)],
+) -> &'a serde_json::Value {
+    lines
+        .iter()
+        .find(|line| pairs.iter().all(|(k, v)| &line[*k] == v))
+        .unwrap_or_else(|| panic!("no log line with {pairs:?} in {lines:#?}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redirect_sets_the_key_streams_sse_and_logs_no_secret() {
+    let mut upstream = start_upstream().await;
+    let setup = start_guard(Some(&upstream)).await;
+    let (verdict, guest) =
+        guest_flow(&setup, TOKEN, "api.anthropic.com", "160.79.104.10:443").await;
+    assert_eq!(verdict.unwrap(), 2, "key-bound host must be redirected");
+    let mut tls = guest.await.unwrap().expect("guest trusts the guard CA");
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+
+    let request = format!(
+        "POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\n\
+         x-api-key: {GUEST_KEY}\r\nauthorization: Bearer {GUEST_BEARER}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n{BODY}",
+        BODY.len()
+    );
+    tls.write_all(request.as_bytes()).await.unwrap();
+
+    let mut buf = Vec::new();
+    read_until(&mut tls, &mut buf, b"data: one").await;
+    upstream.gates.send(()).unwrap();
+    read_until(&mut tls, &mut buf, b"data: two").await;
+    upstream.gates.send(()).unwrap();
+    read_until(&mut tls, &mut buf, b"data: three").await;
+    read_until(&mut tls, &mut buf, b"\r\n0\r\n\r\n").await;
+    let response = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+    assert!(response.starts_with("http/1.1 200"), "{response}");
+    assert!(
+        response.contains("content-type: text/event-stream"),
+        "{response}"
+    );
+
+    let seen = tokio::time::timeout(STEP, upstream.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let head = seen.head.to_ascii_lowercase();
+    assert!(
+        head.starts_with("post /v1/messages?beta=true http/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.contains(&format!(
+            "\r\nx-api-key: {}\r\n",
+            REAL_KEY.to_ascii_lowercase()
+        )),
+        "{head}"
+    );
+    assert_eq!(head.matches("x-api-key:").count(), 1, "{head}");
+    assert!(
+        !head.contains(GUEST_KEY),
+        "guest key reached upstream: {head}"
+    );
+    assert!(
+        !head.contains(GUEST_BEARER),
+        "guest bearer reached upstream: {head}"
+    );
+    assert!(head.contains("\r\nhost: api.anthropic.com\r\n"), "{head}");
+    assert_eq!(seen.body, BODY.as_bytes());
+
+    let lines = log_lines(&setup.log, 2).await;
+    find(
+        &lines,
+        &[
+            ("event", "decision".into()),
+            ("verdict", "redirect".into()),
+            ("machine_id", MACHINE_HEX.into()),
+            ("dest", "160.79.104.10:443".into()),
+            ("host", "api.anthropic.com".into()),
+            ("host_source", "sni".into()),
+        ],
+    );
+    let resp_bytes: usize = EVENTS.iter().map(|e| e.len()).sum();
+    find(
+        &lines,
+        &[
+            ("event", "request".into()),
+            ("machine_id", MACHINE_HEX.into()),
+            ("host", "api.anthropic.com".into()),
+            ("method", "POST".into()),
+            ("path", "/v1/messages".into()),
+            ("status", 200.into()),
+            ("req_bytes", BODY.len().into()),
+            ("resp_bytes", resp_bytes.into()),
+        ],
+    );
+    let raw = std::fs::read_to_string(&setup.log).unwrap();
+    for secret in [
+        REAL_KEY,
+        GUEST_KEY,
+        GUEST_BEARER,
+        "secret-prompt-body",
+        "beta=true",
+    ] {
+        assert!(!raw.contains(secret), "log contains {secret:?}: {raw}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allow_deny_and_wrong_token_are_decided_and_logged() {
+    let setup = start_guard(None).await;
+
+    let (allow, _) = guest_flow(&setup, TOKEN, "github.com", "140.82.121.4:443").await;
+    assert_eq!(allow.unwrap(), 0, "allow-listed host goes direct");
+    let (deny, _) = guest_flow(&setup, TOKEN, "evil.example", "203.0.113.9:443").await;
+    assert_eq!(deny.unwrap(), 1, "unlisted host is denied");
+    let (forged, _) = guest_flow(&setup, [0x43; 32], "github.com", "140.82.121.4:443").await;
+    assert_eq!(forged.unwrap(), 1, "wrong token is denied");
+
+    let lines = log_lines(&setup.log, 3).await;
+    find(
+        &lines,
+        &[
+            ("verdict", "allow".into()),
+            ("host", "github.com".into()),
+            ("dest", "140.82.121.4:443".into()),
+            ("machine_id", MACHINE_HEX.into()),
+            ("reason", "allow_list".into()),
+        ],
+    );
+    find(
+        &lines,
+        &[
+            ("verdict", "deny".into()),
+            ("host", "evil.example".into()),
+            ("dest", "203.0.113.9:443".into()),
+            ("reason", "not_allowed".into()),
+        ],
+    );
+    let forged_line = find(
+        &lines,
+        &[
+            ("verdict", "deny".into()),
+            ("reason", "prelude_rejected".into()),
+        ],
+    );
+    assert!(forged_line.get("machine_id").is_none(), "{forged_line}");
+    for line in &lines {
+        assert!(
+            line["ts"].as_str().is_some_and(|ts| ts.ends_with('Z')),
+            "{line}"
+        );
+    }
+
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(setup.dir.join("ca-key.pem"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "guard CA key must be owner-only");
+}
