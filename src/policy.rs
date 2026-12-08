@@ -1,9 +1,13 @@
-//! The verdict for one flow, from its first bytes alone.
+//! The route for one flow, from its first bytes and its destination.
 //!
-//! Hosts bound to a key are redirected over TLS only. Hosts on the allow list
-//! go direct. Everything else, and anything the guard cannot read, is denied.
+//! Hosts bound to a key are terminated over TLS only. Hosts on the allow list
+//! are spliced by the guard to an address it resolves itself; the address the
+//! guest dialed proves nothing about the name it sent. Only an explicit CIDR
+//! rule admits a flow direct by its address. Everything else, and anything
+//! the guard cannot read, is denied.
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 
 use smolvm_protocol::host_pattern;
 use smolvm_protocol::mediated_egress::Decision;
@@ -25,9 +29,28 @@ impl HostSource {
     }
 }
 
+/// What the guard does with a flow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    Deny,
+    Direct,
+    Splice,
+    Terminate,
+}
+
+impl Route {
+    pub fn decision(self) -> Decision {
+        match self {
+            Route::Deny => Decision::Deny,
+            Route::Direct => Decision::AllowDirect,
+            Route::Splice | Route::Terminate => Decision::Redirect,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Verdict {
-    pub verdict: Decision,
+    pub route: Route,
     pub host: Option<String>,
     pub source: Option<HostSource>,
     pub reason: &'static str,
@@ -36,7 +59,7 @@ pub struct Verdict {
 impl Verdict {
     fn deny(reason: &'static str) -> Self {
         Self {
-            verdict: Decision::Deny,
+            route: Route::Deny,
             host: None,
             source: None,
             reason,
@@ -56,23 +79,29 @@ pub fn decision_name(decision: Decision) -> &'static str {
 pub struct Policy {
     /// Entries in smolvm's strict host pattern form: `=host` or `*.suffix`.
     allow: Vec<String>,
+    /// Explicit address rules: network and prefix length.
+    cidrs: Vec<(IpAddr, u8)>,
     /// Key-bound hosts, and whether the key value is loaded.
     keys: BTreeMap<String, bool>,
 }
 
 impl Policy {
-    /// `allow_text` has one exact host or `*.suffix` per line; `#` starts a
-    /// comment. `keys` names each key-bound host and whether its key loaded.
+    /// `allow_text` has one exact host, `*.suffix` or CIDR (`a.b.c.d/n`,
+    /// `x::/n`) per line; `#` starts a comment. `keys` names each key-bound host and whether its key loaded.
     pub fn parse(allow_text: &str, keys: &[(String, bool)]) -> Result<Self, String> {
         let mut allow = Vec::new();
+        let mut cidrs = Vec::new();
         for (number, line) in allow_text.lines().enumerate() {
             let entry = line.split('#').next().unwrap_or_default().trim();
             if entry.is_empty() {
                 continue;
             }
-            let encoded = host_pattern::encode_strict(entry)
-                .map_err(|error| format!("allow list line {}: {error}", number + 1))?;
-            allow.push(encoded);
+            let result = if entry.contains('/') {
+                parse_cidr(entry).map(|cidr| cidrs.push(cidr))
+            } else {
+                host_pattern::encode_strict(entry).map(|encoded| allow.push(encoded))
+            };
+            result.map_err(|error| format!("allow list line {}: {error}", number + 1))?;
         }
         let mut bound = BTreeMap::new();
         for (host, loaded) in keys {
@@ -81,10 +110,41 @@ impl Policy {
                 None => return Err(format!("key host {host:?} must be an exact host")),
             };
         }
-        Ok(Self { allow, keys: bound })
+        Ok(Self {
+            allow,
+            cidrs,
+            keys: bound,
+        })
     }
 
-    pub fn decide(&self, initial: &[u8]) -> Verdict {
+    pub fn decide(&self, initial: &[u8], dest: SocketAddr) -> Verdict {
+        let verdict = self.by_name(initial);
+        let key_host = matches!(verdict.reason, "key_unavailable" | "plaintext_key_host");
+        if verdict.route == Route::Deny && !key_host && self.in_cidr(dest.ip()) {
+            return Verdict {
+                route: Route::Direct,
+                reason: "cidr_rule",
+                ..verdict
+            };
+        }
+        verdict
+    }
+
+    fn in_cidr(&self, ip: IpAddr) -> bool {
+        self.cidrs.iter().any(|(net, prefix)| match (net, ip) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let mask = u32::MAX.checked_shl(32 - u32::from(*prefix)).unwrap_or(0);
+                u32::from(ip) & mask == u32::from(*net) & mask
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let mask = u128::MAX.checked_shl(128 - u32::from(*prefix)).unwrap_or(0);
+                u128::from(ip) & mask == u128::from(*net) & mask
+            }
+            _ => false,
+        })
+    }
+
+    fn by_name(&self, initial: &[u8]) -> Verdict {
         match peek_client_hello(initial) {
             Peek::ServerName(host) => self.judge(host, HostSource::Sni),
             Peek::Unreadable => Verdict::deny("unreadable_tls"),
@@ -100,21 +160,33 @@ impl Policy {
 
     fn judge(&self, host: String, source: HostSource) -> Verdict {
         let (verdict, reason) = match (self.keys.get(&host), source) {
-            (Some(_), HostSource::Http) => (Decision::Deny, "plaintext_key_host"),
-            (Some(true), HostSource::Sni) => (Decision::Redirect, "key_bound"),
-            (Some(false), HostSource::Sni) => (Decision::Deny, "key_unavailable"),
+            (Some(_), HostSource::Http) => (Route::Deny, "plaintext_key_host"),
+            (Some(true), HostSource::Sni) => (Route::Terminate, "key_bound"),
+            (Some(false), HostSource::Sni) => (Route::Deny, "key_unavailable"),
             (None, _) if self.allow.iter().any(|e| host_pattern::matches(&host, e)) => {
-                (Decision::AllowDirect, "allow_list")
+                (Route::Splice, "allow_list")
             }
-            (None, _) => (Decision::Deny, "not_allowed"),
+            (None, _) => (Route::Deny, "not_allowed"),
         };
         Verdict {
-            verdict,
+            route: verdict,
             host: Some(host),
             source: Some(source),
             reason,
         }
     }
+}
+
+fn parse_cidr(entry: &str) -> Result<(IpAddr, u8), String> {
+    let invalid = || format!("invalid CIDR {entry:?}");
+    let (net, prefix) = entry.split_once('/').ok_or_else(invalid)?;
+    let net: IpAddr = net.parse().map_err(|_| invalid())?;
+    let prefix: u8 = prefix.parse().map_err(|_| invalid())?;
+    let max = if net.is_ipv4() { 32 } else { 128 };
+    if prefix > max {
+        return Err(invalid());
+    }
+    Ok((net, prefix))
 }
 
 /// The normalized Host of a complete HTTP/1.x request head.

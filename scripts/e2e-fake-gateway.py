@@ -21,7 +21,7 @@ parser.add_argument("--sni", required=True)
 parser.add_argument("--dest", required=True, help="IPv4 address the guest dialed")
 parser.add_argument("--port", type=int, default=443)
 parser.add_argument("--machine-id", required=True, help="32 hex digits")
-parser.add_argument("--request", default="", help="HTTP request to send on redirect")
+parser.add_argument("--request", default="", help="HTTP request to send on redirect; none: stop at the verdict")
 args = parser.parse_args()
 
 context = ssl.create_default_context(cafile=args.ca)
@@ -52,7 +52,7 @@ sock = socket.create_connection((host, int(port)), timeout=20)
 sock.sendall(prelude)
 verdict = sock.recv(1)
 print(f"verdict {verdict[0] if verdict else 'closed'}", flush=True)
-if verdict != b"\x02":
+if verdict != b"\x02" or not args.request:
     raise SystemExit(0)
 
 

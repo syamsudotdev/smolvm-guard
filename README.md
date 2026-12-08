@@ -8,8 +8,14 @@ substitution (`docs/mediated-egress.md`, "Availability"). This one host
 program does both jobs:
 
 - It decides each guest TCP flow from its first bytes: TLS SNI or HTTP `Host`.
-- It allows hosts on an allow list (exact host or `*.suffix`, apex excluded),
-  redirects hosts that are bound to an API key, and denies all other flows.
+- For a host on the allow list (exact host or `*.suffix`, apex excluded) it
+  answers redirect. Then it resolves the name on the host, keeps only
+  globally reachable addresses, connects, and splices the raw bytes without
+  terminating TLS. The address that the guest dialed is never used, so a
+  guest cannot send an allowed name to an address of its choice.
+- A flow without a name (no SNI, no `Host`) goes direct only when its
+  destination is in an explicit CIDR line of the allow list.
+- It redirects hosts that are bound to an API key and denies all other flows.
   It also denies flows that it cannot read.
 - On redirect it terminates TLS with its own CA. It removes the
   `authorization`, `proxy-authorization` and `x-api-key` headers that the guest
@@ -33,7 +39,7 @@ target/release/smolvm-guard guard.toml
 ```toml
 listen = "127.0.0.1:43123"      # loopback only
 token_file = "token"             # 64 hex digits, mode 0600; else SMOLVM_INTERCEPTOR_TOKEN
-allow_file = "allow.txt"         # one host or *.suffix per line, # comments
+allow_file = "allow.txt"         # host, *.suffix or CIDR (10.0.0.0/8) per line, # comments
 log_file = "guard.jsonl"
 ca_cert = "ca.pem"               # created with ca_key when both are missing
 ca_key = "ca-key.pem"            # mode 0600; never give it to the guest
@@ -70,9 +76,9 @@ scripts/smolvm-guard-e2e.sh                  # real smolvm 1.40.6 VM; needs /dev
 
 ## Known gaps
 
-- An allowed flow goes direct to the IP that the guest dialed. The guard does
-  not check that this IP is one of the DNS answers for the SNI. A guest can
-  send an allowed SNI to another IP.
+- Allowed traffic flows through the guard process, not straight from smolvm.
+- The guard's DNS answer can differ from the guest's answer. This is correct
+  for the guard but can change which server of a CDN the guest reaches.
 - The guard CA has no name constraints.
 - Each redirected request opens a new upstream connection.
 - Log writes are synchronous. A slow disk slows every decision.

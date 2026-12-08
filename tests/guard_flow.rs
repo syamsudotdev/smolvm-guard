@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -176,11 +177,17 @@ struct Setup {
     log: PathBuf,
 }
 
-async fn start_guard(upstream: Option<&Upstream>) -> Setup {
+/// `origins` maps allowed or key-bound names to the local address the guard
+/// must dial for them, as a host resolver would.
+async fn start_guard(upstream: Option<&Upstream>, origins: &[(&str, SocketAddr)]) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_path_buf();
     std::fs::write(path.join("token"), format!("{TOKEN_HEX}\n")).unwrap();
-    std::fs::write(path.join("allow.txt"), "github.com\n*.npmjs.org\n").unwrap();
+    std::fs::write(
+        path.join("allow.txt"),
+        "github.com\napi.github.com\n*.npmjs.org\n",
+    )
+    .unwrap();
     std::fs::write(path.join("anthropic.key"), format!("{REAL_KEY}\n")).unwrap();
     for secret in ["token", "anthropic.key"] {
         std::fs::set_permissions(path.join(secret), std::fs::Permissions::from_mode(0o600))
@@ -192,6 +199,9 @@ async fn start_guard(upstream: Option<&Upstream>) -> Setup {
         std::fs::write(path.join("upstream-ca.pem"), &upstream.ca_pem).unwrap();
         upstream_roots = Some(path.join("upstream-ca.pem"));
         upstream_override.insert("api.anthropic.com".to_string(), upstream.addr.to_string());
+    }
+    for (name, addr) in origins {
+        upstream_override.insert(name.to_string(), addr.to_string());
     }
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
@@ -224,6 +234,8 @@ async fn start_guard(upstream: Option<&Upstream>) -> Setup {
 
 /// The smolvm gateway: hold one whole TLS record, ask the decider, and on
 /// redirect relay the rest of the guest stream over the decider connection.
+/// On allow direct it dials the destination the guest asked for and sends
+/// the held bytes first, as smolvm does.
 async fn gateway(
     guard: SocketAddr,
     token: [u8; 32],
@@ -239,7 +251,7 @@ async fn gateway(
         machine_id: MACHINE,
         parent_id: [0; 16],
         destination,
-        initial_bytes: initial,
+        initial_bytes: initial.clone(),
     };
     let mut bytes = Vec::new();
     prelude.write_to(&mut bytes, &token)?;
@@ -247,17 +259,33 @@ async fn gateway(
     decider.write_all(&bytes).await?;
     let mut verdict = [0u8; 1];
     decider.read_exact(&mut verdict).await?;
-    if verdict[0] == 2 {
-        tokio::spawn(async move {
-            let _ = tokio::io::copy_bidirectional(&mut guest, &mut decider).await;
-        });
+    match verdict[0] {
+        2 => {
+            tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut guest, &mut decider).await;
+            });
+        }
+        0 => {
+            if let Ok(mut origin) = TcpStream::connect(destination).await {
+                tokio::spawn(async move {
+                    if origin.write_all(&initial).await.is_ok() {
+                        let _ = tokio::io::copy_bidirectional(&mut guest, &mut origin).await;
+                    }
+                });
+            }
+        }
+        _ => {}
     }
     Ok(verdict[0])
 }
 
 fn guest_connector(dir: &Path) -> TlsConnector {
+    guest_connector_trusting(&dir.join("ca.pem"))
+}
+
+fn guest_connector_trusting(ca: &Path) -> TlsConnector {
     let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_file_iter(dir.join("ca.pem")).unwrap() {
+    for cert in CertificateDer::pem_file_iter(ca).unwrap() {
         roots.add(cert.unwrap()).unwrap();
     }
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -330,7 +358,7 @@ fn find<'a>(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn redirect_sets_the_key_streams_sse_and_logs_no_secret() {
     let mut upstream = start_upstream().await;
-    let setup = start_guard(Some(&upstream)).await;
+    let setup = start_guard(Some(&upstream), &[]).await;
     let (verdict, guest) =
         guest_flow(&setup, TOKEN, "api.anthropic.com", "160.79.104.10:443").await;
     assert_eq!(verdict.unwrap(), 2, "key-bound host must be redirected");
@@ -439,10 +467,15 @@ async fn redirect_sets_the_key_streams_sse_and_logs_no_secret() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn allow_deny_and_wrong_token_are_decided_and_logged() {
-    let setup = start_guard(None).await;
+    let (github, _) = start_trap().await;
+    let setup = start_guard(None, &[("github.com", github)]).await;
 
     let (allow, _) = guest_flow(&setup, TOKEN, "github.com", "140.82.121.4:443").await;
-    assert_eq!(allow.unwrap(), 0, "allow-listed host goes direct");
+    assert_eq!(
+        allow.unwrap(),
+        2,
+        "allow-listed host is spliced by the guard"
+    );
     let (deny, _) = guest_flow(&setup, TOKEN, "evil.example", "203.0.113.9:443").await;
     assert_eq!(deny.unwrap(), 1, "unlisted host is denied");
     let (forged, _) = guest_flow(&setup, [0x43; 32], "github.com", "140.82.121.4:443").await;
@@ -452,9 +485,10 @@ async fn allow_deny_and_wrong_token_are_decided_and_logged() {
     find(
         &lines,
         &[
-            ("verdict", "allow".into()),
+            ("verdict", "redirect".into()),
             ("host", "github.com".into()),
             ("dest", "140.82.121.4:443".into()),
+            ("resolved", github.to_string().into()),
             ("machine_id", MACHINE_HEX.into()),
             ("reason", "allow_list".into()),
         ],
@@ -493,7 +527,7 @@ async fn allow_deny_and_wrong_token_are_decided_and_logged() {
 #[tokio::test]
 async fn secrets_readable_by_others_are_refused() {
     for name in ["token", "anthropic.key", "ca-key.pem"] {
-        let setup = start_guard(None).await;
+        let setup = start_guard(None, &[]).await;
         let config_dir = setup.dir.clone();
         std::fs::set_permissions(
             config_dir.join(name),
@@ -525,4 +559,115 @@ async fn secrets_readable_by_others_are_refused() {
             "{name} readable by others was accepted: {error:?}"
         );
     }
+}
+
+/// A listener that counts connections and closes them: the address a guest
+/// dialed, which must not be reached for an allowed name.
+async fn start_trap() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    (addr, hits)
+}
+
+/// A TLS origin for `name` that answers every request with "real origin".
+async fn start_origin(name: &str) -> (SocketAddr, String) {
+    let (ca_params, ca_key, ca_pem) = test_ca("fake origin CA");
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec![name.to_string()])
+        .unwrap()
+        .signed_by(&leaf_key, &issuer)
+        .unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![leaf.der().clone()],
+        PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes()).unwrap(),
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                read_until(&mut tls, &mut buf, b"\r\n\r\n").await;
+                let _ = tls
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\n\r\nreal origin")
+                    .await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    (addr, ca_pem)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allowed_name_sent_to_another_ip_reaches_only_the_resolved_address() {
+    let (dialed, dialed_hits) = start_trap().await;
+    let (origin, origin_ca) = start_origin("api.github.com").await;
+    let setup = start_guard(None, &[("api.github.com", origin)]).await;
+    std::fs::write(setup.dir.join("origin-ca.pem"), &origin_ca).unwrap();
+
+    // The guest names an allowed host but dials an address of its choice.
+    let (guest_end, gateway_end) = tokio::io::duplex(64 * 1024);
+    let connector = guest_connector_trusting(&setup.dir.join("origin-ca.pem"));
+    let guest = tokio::spawn(async move {
+        connector
+            .connect(ServerName::try_from("api.github.com").unwrap(), guest_end)
+            .await
+    });
+    let verdict = gateway(setup.guard, TOKEN, dialed, gateway_end).await;
+    let tls = tokio::time::timeout(STEP, guest).await;
+
+    assert_eq!(
+        dialed_hits.load(Ordering::SeqCst),
+        0,
+        "the guest reached the address it dialed instead of the resolved one"
+    );
+    assert_eq!(
+        verdict.unwrap(),
+        2,
+        "allowed name must be spliced by the guard"
+    );
+    let mut tls = tls
+        .unwrap()
+        .unwrap()
+        .expect("guest TLS ends at the real origin");
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: api.github.com\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    read_until(&mut tls, &mut buf, b"real origin").await;
+    assert_eq!(dialed_hits.load(Ordering::SeqCst), 0);
+
+    let lines = log_lines(&setup.log, 1).await;
+    find(
+        &lines,
+        &[
+            ("event", "decision".into()),
+            ("verdict", "redirect".into()),
+            ("reason", "allow_list".into()),
+            ("host", "api.github.com".into()),
+            ("dest", dialed.to_string().into()),
+            ("resolved", origin.to_string().into()),
+        ],
+    );
 }

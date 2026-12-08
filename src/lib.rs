@@ -10,6 +10,7 @@ pub mod log;
 pub mod policy;
 pub mod prelude;
 mod proxy;
+pub mod splice;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -26,7 +27,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config::{Config, KeySpec, TOKEN_ENV};
 use crate::log::{Logger, Record};
-use crate::policy::{decision_name, Policy};
+use crate::policy::{decision_name, Policy, Route};
 
 /// smolvm holds a flow at most 100 ms before it asks; this bounds a stalled
 /// or hostile local peer.
@@ -142,7 +143,38 @@ impl Guard {
                 return;
             }
         };
-        let verdict = self.policy.decide(&flow.initial_bytes);
+        let verdict = self.policy.decide(&flow.initial_bytes, flow.destination);
+        if let (Route::Splice, Some(host)) = (verdict.route, verdict.host.as_deref()) {
+            let connected = splice::connect(&self, host, flow.destination.port()).await;
+            let (decision, reason, resolved) = match &connected {
+                Ok((_, address)) => (
+                    Decision::Redirect,
+                    verdict.reason,
+                    Some(address.to_string()),
+                ),
+                Err(reason) => (Decision::Deny, *reason, None),
+            };
+            self.log.write(Record {
+                event: "decision",
+                machine_id: Some(flow.machine_id.clone()),
+                parent_id: Some(flow.parent_id.clone()),
+                dest: Some(flow.destination.to_string()),
+                host: Some(host.to_string()),
+                resolved,
+                host_source: verdict.source.map(|s| s.as_str()),
+                verdict: Some(decision_name(decision)),
+                reason: Some(reason),
+                ..Record::default()
+            });
+            if stream.write_all(&[decision as u8]).await.is_err() {
+                return;
+            }
+            drop(permit);
+            if let Ok((upstream, _)) = connected {
+                splice::relay(stream, upstream, &flow.initial_bytes).await;
+            }
+            return;
+        }
         self.log.write(Record {
             event: "decision",
             machine_id: Some(flow.machine_id.clone()),
@@ -150,15 +182,19 @@ impl Guard {
             dest: Some(flow.destination.to_string()),
             host: verdict.host.clone(),
             host_source: verdict.source.map(|s| s.as_str()),
-            verdict: Some(decision_name(verdict.verdict)),
+            verdict: Some(decision_name(verdict.route.decision())),
             reason: Some(verdict.reason),
             ..Record::default()
         });
-        if stream.write_all(&[verdict.verdict as u8]).await.is_err() {
+        if stream
+            .write_all(&[verdict.route.decision() as u8])
+            .await
+            .is_err()
+        {
             return;
         }
         drop(permit);
-        if let (Decision::Redirect, Some(host)) = (verdict.verdict, verdict.host) {
+        if let (Route::Terminate, Some(host)) = (verdict.route, verdict.host) {
             proxy::serve(self, stream, flow, host).await;
         }
     }

@@ -5,8 +5,9 @@
 #   scripts/smolvm-guard-e2e.sh --host-only  no VM: a fake gateway stands in
 #
 # Both modes build the guard, start a fake api.anthropic.com on loopback, and
-# check three flows: an allowed host goes direct, an unlisted host is denied,
-# and api.anthropic.com is redirected to the fake upstream with the host-side
+# check these flows: an allowed host is spliced by the guard to an address it
+# resolves itself (also when the guest dialed another IP), an unlisted host is
+# denied, and api.anthropic.com is redirected to the fake upstream with the host-side
 # key and an SSE stream that arrives event by event. The VM mode installs the
 # pinned smolvm release after a checksum check, and also reports whether the
 # guard CA given as extraCaRoots reaches a mediated guest.
@@ -151,8 +152,10 @@ if [[ $mode == host ]]; then
     uv run python -I "$crate/scripts/e2e-fake-gateway.py" --guard "127.0.0.1:$guard_port" \
       --token-file "$work/guard/token" --ca "$work/guard/ca.pem" --machine-id "$machine_id" "$@"
   }
-  [[ $(gw --sni example.com --dest 93.184.215.14) == 'verdict 0' ]] || fail 'allowed host not allowed'
-  pass 'allowed host: verdict allow'
+  # The guard resolves example.com through the host's DNS and connects to it.
+  [[ $(gw --sni example.com --dest 203.0.113.1) == 'verdict 2' ]] || fail 'allowed host not spliced'
+  pass 'allowed host dialed at another IP: verdict redirect (splice)'
+  bypass_dest=203.0.113.1:443
   [[ $(gw --sni example.org --dest 93.184.215.15) == 'verdict 1' ]] || fail 'unlisted host not denied'
   pass 'unlisted host: verdict deny'
   request=$'POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\n'
@@ -232,7 +235,15 @@ else
   # 7. Guest flows.
   guest 'wget -q -T 15 -O /dev/null http://example.com/ && echo ALLOWED || echo FAILED'
   [[ $(jq -r .stdout <<<"$body") == *ALLOWED* ]] || fail "allowed host failed: $body"
-  pass 'allowed host reached directly from the guest'
+  pass 'allowed host reached from the guest through the guard'
+  # An allowed name sent to another IP must reach the name, not that IP.
+  guest "printf 'GET / HTTP/1.1\\r\\nHost: example.com\\r\\nConnection: close\\r\\n\\r\\n' | nc -w 10 1.1.1.1 80"
+  [[ $(jq -r .stdout <<<"$body") == *'Example Domain'* ]] || fail "allowed name at another IP did not reach example.com: $body"
+  pass 'allowed name sent to 1.1.1.1 reached example.com, not 1.1.1.1'
+  bypass_dest=1.1.1.1:80
+  # A flow without a name is denied: no CIDR rule exists.
+  guest 'printf ping | nc -w 5 1.1.1.1 9999; true'
+
   guest 'wget -q -T 15 -O /dev/null http://example.org/ && echo LEAKED || echo BLOCKED'
   [[ $(jq -r .stdout <<<"$body") == *BLOCKED* ]] || fail "unlisted host was reached: $body"
   pass 'unlisted host blocked in the guest'
@@ -272,7 +283,13 @@ pass 'upstream got the host key and no guest credential'
 # 9. Guard log: every decision, the request, and no secret.
 for _ in $(seq 50); do grep -q '"event":"request_end"' "$log" 2>/dev/null && break; sleep 0.1; done
 line() { jq -c "select($1)" "$log" | sed -n 1p; }
-[[ -n $(line ".verdict == \"allow\" and .host == \"example.com\" and .machine_id == \"$machine_id\"") ]] || fail "no allow line: $(cat "$log")"
+[[ -n $(line ".verdict == \"redirect\" and .reason == \"allow_list\" and .host == \"example.com\" and .resolved != null and .machine_id == \"$machine_id\"") ]] \
+  || fail "no allow line: $(cat "$log")"
+[[ -n $(line ".reason == \"allow_list\" and .dest == \"$bypass_dest\" and .resolved != null and .resolved != \"$bypass_dest\"") ]] \
+  || fail "allowed name at another IP was not resolved again: $(cat "$log")"
+if [[ $mode == vm ]]; then
+  [[ -n $(line '.verdict == "deny" and .dest == "1.1.1.1:9999" and .reason == "unknown_protocol"') ]] || fail "nameless flow not denied: $(cat "$log")"
+fi
 [[ -n $(line '.verdict == "deny" and .host == "example.org" and .reason == "not_allowed"') ]] || fail "no deny line: $(cat "$log")"
 [[ -n $(line '.verdict == "redirect" and .host == "api.anthropic.com"') ]] || fail "no redirect line: $(cat "$log")"
 [[ -n $(line '.event == "request" and .method == "POST" and .path == "/v1/messages" and .status == 200') ]] \
@@ -282,7 +299,7 @@ line() { jq -c "select($1)" "$log" | sed -n 1p; }
 for secret in "$fake_key" "$guest_key" guest-bearer "$marker" beta=true; do
   if grep -qF -- "$secret" "$log"; then fail "guard log contains $secret"; fi
 done
-pass 'guard log has allow, deny, redirect, request and request_end lines and no secret'
+pass 'guard log has splice (with resolved address), deny, redirect, request and request_end lines and no secret'
 
 echo
 echo "guard log ($log):"

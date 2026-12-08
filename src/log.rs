@@ -26,6 +26,9 @@ pub struct Record {
     pub dest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The address the guard resolved and dialed for a spliced flow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_source: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
