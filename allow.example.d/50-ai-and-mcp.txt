@@ -1,0 +1,8 @@
+# smolvm-guard allow list part (syntax: 00-github.txt): one host, *.suffix or a.b.c.d/n per line.
+
+# --- agents / MCP ---
+api.anthropic.com                # key-bound in the guard
+api.openai.com                   # key-bound in the guard; only if you use it
+api.figma.com                    # figma MCP
+mcp.context7.com
+mcp.grep.app

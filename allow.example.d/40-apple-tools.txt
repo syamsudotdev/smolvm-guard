@@ -1,0 +1,7 @@
+# smolvm-guard allow list part (syntax: 00-github.txt): one host, *.suffix or a.b.c.d/n per line.
+
+# --- ios tooling (on Linux only partly relevant) ---
+formulae.brew.sh
+ghcr.io
+brew.sh
+download.swift.org

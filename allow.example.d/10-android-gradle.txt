@@ -1,0 +1,13 @@
+# smolvm-guard allow list part (syntax: 00-github.txt): one host, *.suffix or a.b.c.d/n per line.
+
+# --- android / gradle ---
+services.gradle.org              # Gradle distribution
+downloads.gradle.org             # redirect target of services.gradle.org (verify)
+repo.maven.apache.org            # mavenCentral()
+dl.google.com                    # google() Maven + Android SDK, emulator, system images
+maven.google.com                 # google() declared host
+plugins.gradle.org               # gradlePluginPortal()
+plugins-artifacts.gradle.org     # plugin JAR redirect target (verify)
+jitpack.io
+artifact.bytedance.com           # TikTok Open SDK
+api.foojay.io                    # JDK provisioning; the JDK download host itself is Unknown

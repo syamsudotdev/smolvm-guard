@@ -39,7 +39,8 @@ target/release/smolvm-guard guard.toml
 ```toml
 listen = "127.0.0.1:43123"      # loopback only
 token_file = "token"             # 64 hex digits, mode 0600; else SMOLVM_INTERCEPTOR_TOKEN
-allow_file = "allow.txt"         # host, *.suffix or CIDR (10.0.0.0/8) per line, # comments
+allow_file = "allow.d"           # a directory of *.txt parts, or one file; host,
+                                 # *.suffix or CIDR (10.0.0.0/8) per line, # comments
 log_file = "guard.jsonl"
 ca_cert = "ca.pem"               # created with ca_key when both are missing
 ca_key = "ca-key.pem"            # mode 0600; never give it to the guest
@@ -61,14 +62,45 @@ env = "ANTHROPIC_API_KEY"        # or file = "anthropic.key"
 When a key is not set, flows to its host are denied with the reason
 `key_unavailable`.
 
-`allow.example.txt` is a template allow list for common build, package and
-agent hosts. Copy it to `allow.txt` and remove the hosts that you do not use;
-`tests/allow_example.rs` checks that each line parses.
+### Allow list directory
+
+`allow_file` may name one file or a directory. For a directory, the guard
+merges the parts each time it starts, so a part that you add or delete
+applies at the next start:
+
+- It reads every `*.txt` file directly in the directory, in byte order of
+  the file names (`00-` before `10-`, and `100-` before `20-`). It skips
+  hidden files, other extensions and subdirectories.
+- An entry in two parts is kept once.
+- An error names the part and the line, for example
+  `allow.d/10-android-gradle.txt line 4: invalid host pattern ...`.
+- A missing directory, a directory without a `*.txt` part, or parts without
+  any entry stop the start. The guard does not start with an empty list that
+  denies every name.
+- The log gets one `allow_file` line per part with its entry count, and one
+  `allow_merged` line with the number of unique entries.
+
+`allow.example.d/` is the template, split by context: `00-github.txt`,
+`10-android-gradle.txt`, `20-javascript.txt`, `30-rust.txt`,
+`40-apple-tools.txt`, `50-ai-and-mcp.txt`, and `90-optional.txt` (all
+commented out). Make your own copy, then delete the parts that you do not
+need and edit the rest:
+
+```sh
+cp -r allow.example.d allow.d
+```
+
+`tests/allow_example.rs` checks that each template line parses and that the
+parts hold the entries of the former single-file template.
 
 Start the machine with every TCP flow sent to the guard. Give the guest the
 guard CA (`ca.pem`) so that it trusts the guard certificates:
 
+Start the guard before the machine. It merges `allow.d/` when it starts, so
+restart it to apply a changed part.
+
 ```sh
+target/release/smolvm-guard guard.toml &
 export SMOLVM_INTERCEPTOR_TOKEN=$(cat token)
 # machine egressRules: [{"transport":"tcp","action":"redirect"}]
 smolvm machine start --name worker --mediated-egress --egress-interceptor 127.0.0.1:43123
@@ -142,7 +174,7 @@ Notes:
   which the allow list decides (seen with `curl -sI` on 2026-12-08):
   `releases/download` to `release-assets.githubusercontent.com`, `raw` to
   `raw.githubusercontent.com` (both `*.githubusercontent.com`), and
-  `archive` to `codeload.github.com`. `allow.example.txt` lists them.
+  `archive` to `codeload.github.com`. `allow.example.d/00-github.txt` lists them.
 - **Guest trust:** git uses the system bundle or `SSL_CERT_FILE` /
   `GIT_SSL_CAINFO`. smolvm `--extra-ca-roots ca.pem` appends the guard CA to
   `/run/smolvm/ca-bundle.pem` and sets those variables (smolvm

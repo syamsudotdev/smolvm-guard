@@ -111,11 +111,15 @@ guest_key=guest-placeholder-value
 marker=prompt-body-marker
 mkdir -m 700 "$work/guard"
 (umask 077; printf '%s\n' "$token" >"$work/guard/token"; printf '%s\n' "$fake_key" >"$work/guard/anthropic.key")
-printf 'example.com\n' >"$work/guard/allow.txt"
+# The allow list is a directory of parts that the guard merges at start.
+mkdir "$work/guard/allow.d"
+printf '# web\nexample.com\n' >"$work/guard/allow.d/10-web.txt"
+printf 'example.com\n' >"$work/guard/allow.d/20-again.txt"
+printf 'example.org\n' >"$work/guard/allow.d/notes.md"
 cat >"$work/guard/guard.toml" <<EOF
 listen = "127.0.0.1:$guard_port"
 token_file = "token"
-allow_file = "allow.txt"
+allow_file = "allow.d"
 log_file = "guard.jsonl"
 ca_cert = "ca.pem"
 ca_key = "ca-key.pem"
@@ -283,6 +287,10 @@ pass 'upstream got the host key and no guest credential'
 # 9. Guard log: every decision, the request, and no secret.
 for _ in $(seq 50); do grep -q '"event":"request_end"' "$log" 2>/dev/null && break; sleep 0.1; done
 line() { jq -c "select($1)" "$log" | sed -n 1p; }
+[[ $(jq -c 'select(.event == "allow_file") | [.source, .entries]' "$log" | tr -d '\n') == '["allow.d/10-web.txt",1]["allow.d/20-again.txt",1]' ]] \
+  || fail "allow parts not logged in name order: $(cat "$log")"
+[[ -n $(line '.event == "allow_merged" and .source == "allow.d" and .entries == 1') ]] || fail "no merged total: $(cat "$log")"
+pass 'guard merged allow.d/*.txt at start (notes.md skipped) and logged each part'
 [[ -n $(line ".verdict == \"redirect\" and .reason == \"allow_list\" and .host == \"example.com\" and .resolved != null and .machine_id == \"$machine_id\"") ]] \
   || fail "no allow line: $(cat "$log")"
 [[ -n $(line ".reason == \"allow_list\" and .dest == \"$bypass_dest\" and .resolved != null and .resolved != \"$bypass_dest\"") ]] \

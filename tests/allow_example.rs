@@ -1,34 +1,97 @@
-//! The allow list template parses line by line with the guard's own parser,
-//! and holds the entries the user's projects need. Oracle: the template's
-//! purpose (allow-list requirements), not the parser's output.
+//! The allow list template directory: each file parses with the guard's own
+//! loader, and the files together hold the entries of the single-file
+//! template they replace. Oracle: the entries of
+//! smolvm-guard/allow.example.txt at commit f14686a, written here as literals.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use smolvm_guard::policy::{Policy, Route};
 
-fn template() -> String {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/allow.example.txt");
-    std::fs::read_to_string(path).unwrap_or_else(|error| panic!("read {path}: {error}"))
+/// The 28 entries of f14686a:smolvm-guard/allow.example.txt, in file order.
+const OLD_ENTRIES: [&str; 28] = [
+    "github.com",
+    "api.github.com",
+    "*.githubusercontent.com",
+    "codeload.github.com",
+    "services.gradle.org",
+    "downloads.gradle.org",
+    "repo.maven.apache.org",
+    "dl.google.com",
+    "maven.google.com",
+    "plugins.gradle.org",
+    "plugins-artifacts.gradle.org",
+    "jitpack.io",
+    "artifact.bytedance.com",
+    "api.foojay.io",
+    "registry.npmjs.org",
+    "cdn.playwright.dev",
+    "index.crates.io",
+    "static.crates.io",
+    "static.rust-lang.org",
+    "formulae.brew.sh",
+    "ghcr.io",
+    "brew.sh",
+    "download.swift.org",
+    "api.anthropic.com",
+    "api.openai.com",
+    "api.figma.com",
+    "mcp.context7.com",
+    "mcp.grep.app",
+];
+
+fn template() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/allow.example.d"))
 }
 
 #[test]
-fn every_line_of_the_template_parses() {
-    let text = template();
-    let bad: Vec<String> = text
-        .lines()
-        .enumerate()
-        .filter_map(|(number, line)| {
-            Policy::parse(line, &[])
-                .err()
-                .map(|error| format!("line {}: {line:?}: {error}", number + 1))
-        })
-        .collect();
+fn the_template_files_hold_exactly_the_old_entries_once() {
+    let (policy, sources) = Policy::load(&template(), &[]).expect("template loads");
+    let names: Vec<&str> = sources.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "allow.example.d/00-github.txt",
+            "allow.example.d/10-android-gradle.txt",
+            "allow.example.d/20-javascript.txt",
+            "allow.example.d/30-rust.txt",
+            "allow.example.d/40-apple-tools.txt",
+            "allow.example.d/50-ai-and-mcp.txt",
+            "allow.example.d/90-optional.txt",
+        ]
+    );
+    let merged: BTreeSet<String> = policy.entries().into_iter().collect();
+    let old: BTreeSet<String> = OLD_ENTRIES.iter().map(|e| e.to_string()).collect();
+    assert_eq!(merged, old);
+    // Each entry is in exactly one file: the per-file counts add up to 28.
+    let total: usize = sources.iter().map(|s| s.entries).sum();
+    assert_eq!(total, OLD_ENTRIES.len(), "{sources:?}");
+    assert_eq!(
+        sources.last().unwrap().entries,
+        0,
+        "90-optional.txt is all comments"
+    );
+}
+
+#[test]
+fn every_line_of_every_template_file_parses() {
+    let mut bad = Vec::new();
+    for entry in std::fs::read_dir(template()).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (number, line) in text.lines().enumerate() {
+            if let Err(error) = Policy::parse(line, &[]) {
+                bad.push(format!("{} line {}: {error}", path.display(), number + 1));
+            }
+        }
+    }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
 #[test]
 fn the_template_allows_the_expected_hosts() {
-    let policy = Policy::parse(&template(), &[]).expect("template parses");
+    let (policy, _) = Policy::load(&template(), &[]).expect("template loads");
     let dest: SocketAddr = "203.0.113.9:443".parse().unwrap();
     let route = |host: &str| {
         let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
@@ -47,6 +110,7 @@ fn the_template_allows_the_expected_hosts() {
         ("release-assets.githubusercontent.com", Route::Splice),
         ("raw.githubusercontent.com", Route::Splice),
         ("codeload.github.com", Route::Splice),
+        ("pypi.org", Route::Deny),                      // commented out in 90-optional.txt
         ("example.com", Route::Deny),
     ];
     let wrong: Vec<String> = rows

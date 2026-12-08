@@ -14,6 +14,7 @@ use time::OffsetDateTime;
 #[derive(Debug, Default, Serialize)]
 pub struct Record {
     pub ts: String,
+    /// `allow_file` per allow list file and `allow_merged` once, at start;
     /// `decision` per flow; `request` (at the response head) and
     /// `request_end` (with byte counts) per HTTP request on a redirected
     /// flow; `redirect_error` when a redirected flow fails before a request.
@@ -46,6 +47,12 @@ pub struct Record {
     pub req_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resp_bytes: Option<u64>,
+    /// An allow list file, or the configured allow path for the merged total.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Entries in that file, or unique entries after the merge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entries: Option<u64>,
 }
 
 pub struct Logger {

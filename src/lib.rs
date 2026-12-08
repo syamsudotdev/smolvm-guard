@@ -80,9 +80,8 @@ impl Guard {
                 keys.insert(host, key);
             }
         }
-        let allow_text = std::fs::read_to_string(&config.allow_file)
-            .with_context(|| format!("read allow list {}", config.allow_file.display()))?;
-        let policy = Policy::parse(&allow_text, &key_hosts).map_err(anyhow::Error::msg)?;
+        let (policy, sources) =
+            Policy::load(&config.allow_file, &key_hosts).map_err(anyhow::Error::msg)?;
 
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let ca = ca::GuardCa::load_or_create(&config.ca_cert, &config.ca_key, provider.clone())?;
@@ -103,6 +102,24 @@ impl Guard {
 
         let log = Logger::open(&config.log_file)
             .with_context(|| format!("open log {}", config.log_file.display()))?;
+        for source in &sources {
+            log.write(Record {
+                event: "allow_file",
+                source: Some(source.name.clone()),
+                entries: Some(source.entries as u64),
+                ..Record::default()
+            });
+        }
+        let allow_name = config.allow_file.file_name().map_or_else(
+            || config.allow_file.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        log.write(Record {
+            event: "allow_merged",
+            source: Some(allow_name),
+            entries: Some(policy.entries().len() as u64),
+            ..Record::default()
+        });
         Ok(Arc::new(Self {
             token,
             policy,

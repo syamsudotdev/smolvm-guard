@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 
 use smolvm_protocol::host_pattern;
 use smolvm_protocol::mediated_egress::Decision;
@@ -75,34 +76,98 @@ pub fn decision_name(decision: Decision) -> &'static str {
     }
 }
 
+/// One allow list file and how many entries it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub name: String,
+    pub entries: usize,
+}
+
 #[derive(Debug)]
 pub struct Policy {
     /// Entries in smolvm's strict host pattern form: `=host` or `*.suffix`.
     allow: Vec<String>,
     /// Explicit address rules: network and prefix length.
     cidrs: Vec<(IpAddr, u8)>,
+    /// Every entry once, as written, in the order first seen.
+    entries: Vec<String>,
     /// Key-bound hosts, and whether the key value is loaded.
     keys: BTreeMap<String, bool>,
 }
 
 impl Policy {
     /// `allow_text` has one exact host, `*.suffix` or CIDR (`a.b.c.d/n`,
-    /// `x::/n`) per line; `#` starts a comment. `keys` names each key-bound host and whether its key loaded.
+    /// `x::/n`) per line; `#` starts a comment. `keys` names each key-bound
+    /// host and whether its key loaded.
     pub fn parse(allow_text: &str, keys: &[(String, bool)]) -> Result<Self, String> {
-        let mut allow = Vec::new();
-        let mut cidrs = Vec::new();
-        for (number, line) in allow_text.lines().enumerate() {
-            let entry = line.split('#').next().unwrap_or_default().trim();
-            if entry.is_empty() {
-                continue;
-            }
-            let result = if entry.contains('/') {
-                parse_cidr(entry).map(|cidr| cidrs.push(cidr))
-            } else {
-                host_pattern::encode_strict(entry).map(|encoded| allow.push(encoded))
-            };
-            result.map_err(|error| format!("allow list line {}: {error}", number + 1))?;
+        let mut policy = Self::with_keys(keys)?;
+        policy.add("allow list", allow_text)?;
+        Ok(policy)
+    }
+
+    /// Load the allow list at `path`: one file, or a directory whose `*.txt`
+    /// files (not hidden, not in subdirectories) merge in byte order of their
+    /// names. A directory without such a file or without any entry is an
+    /// error, not a list that denies every name. Errors name the file and line.
+    pub fn load(path: &Path, keys: &[(String, bool)]) -> Result<(Self, Vec<Source>), String> {
+        let shown = |p: &Path| {
+            p.file_name().map_or_else(
+                || p.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            )
+        };
+        let read = |p: &Path| {
+            std::fs::read_to_string(p).map_err(|error| format!("{}: {error}", p.display()))
+        };
+        let mut policy = Self::with_keys(keys)?;
+        let meta =
+            std::fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        if !meta.is_dir() {
+            let name = shown(path);
+            let entries = policy.add(&name, &read(path)?)?;
+            return Ok((policy, vec![Source { name, entries }]));
         }
+        let dir = shown(path);
+        let listing =
+            std::fs::read_dir(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut files: Vec<(std::ffi::OsString, PathBuf)> = listing
+            .filter_map(Result::ok)
+            .map(|entry| (entry.file_name(), entry.path()))
+            .filter(|(name, file)| {
+                let visible = !name.as_encoded_bytes().starts_with(b".");
+                let txt = file.extension().is_some_and(|e| e == "txt");
+                visible && txt && std::fs::metadata(file).is_ok_and(|m| m.is_file())
+            })
+            .collect();
+        files.sort();
+        if files.is_empty() {
+            return Err(format!(
+                "{}: the allow list directory has no .txt file",
+                path.display()
+            ));
+        }
+        let mut sources = Vec::new();
+        for (name, file) in files {
+            let name = format!("{dir}/{}", name.to_string_lossy());
+            let entries = policy.add(&name, &read(&file)?)?;
+            sources.push(Source { name, entries });
+        }
+        if policy.entries.is_empty() {
+            return Err(format!(
+                "{}: the allow list directory has no entry; the guard would deny every name",
+                path.display()
+            ));
+        }
+        Ok((policy, sources))
+    }
+
+    /// The merged entries in the order first seen, as written in the files
+    /// (exact hosts without a marker).
+    pub fn entries(&self) -> Vec<String> {
+        self.entries.clone()
+    }
+
+    fn with_keys(keys: &[(String, bool)]) -> Result<Self, String> {
         let mut bound = BTreeMap::new();
         for (host, loaded) in keys {
             match host_pattern::encode_strict(host)?.strip_prefix('=') {
@@ -111,10 +176,41 @@ impl Policy {
             };
         }
         Ok(Self {
-            allow,
-            cidrs,
+            allow: Vec::new(),
+            cidrs: Vec::new(),
+            entries: Vec::new(),
             keys: bound,
         })
+    }
+
+    /// Add the entries of one file named `name`; return how many it holds.
+    /// An entry already present is counted but not added again.
+    fn add(&mut self, name: &str, text: &str) -> Result<usize, String> {
+        let mut count = 0;
+        for (number, line) in text.lines().enumerate() {
+            let entry = line.split('#').next().unwrap_or_default().trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let at = |error: String| format!("{name} line {}: {error}", number + 1);
+            if entry.contains('/') {
+                let (net, prefix) = parse_cidr(entry).map_err(at)?;
+                let shown = format!("{net}/{prefix}");
+                if !self.entries.contains(&shown) {
+                    self.cidrs.push((net, prefix));
+                    self.entries.push(shown);
+                }
+            } else {
+                let encoded = host_pattern::encode_strict(entry).map_err(at)?;
+                let shown = encoded.strip_prefix('=').unwrap_or(&encoded).to_string();
+                if !self.entries.contains(&shown) {
+                    self.allow.push(encoded);
+                    self.entries.push(shown);
+                }
+            }
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub fn decide(&self, initial: &[u8], dest: SocketAddr) -> Verdict {

@@ -1,0 +1,5 @@
+# smolvm-guard allow list part (syntax: 00-github.txt): one host, *.suffix or a.b.c.d/n per line.
+
+# --- js ---
+registry.npmjs.org
+cdn.playwright.dev               # playwright install

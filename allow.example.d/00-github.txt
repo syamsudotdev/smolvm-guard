@@ -1,0 +1,13 @@
+# Template allow list for smolvm-guard (syntax: README.md and src/policy.rs).
+# host = exact; *.suffix = subdomains only (not the bare domain); a.b.c.d/n = CIDR for flows without a name.
+# Source: read-only scan of the user's projects (2026-12-08). Copy this directory to allow.d/ and delete the files you do not need.
+
+# --- base / code hosting ---
+github.com
+api.github.com
+*.githubusercontent.com          # release assets, raw scripts, Homebrew bottles (host varies per asset)
+codeload.github.com              # archive tarballs: github.com/<o>/<r>/archive/... redirects here
+# NOTE: git over SSH (git@github.com, port 22, no SNI) is denied. Use https remotes instead:
+#         git remote set-url origin https://github.com/<owner>/<repo>.git
+#       and bind github.com and api.github.com to a token in guard.toml ([[key]] with
+#       paths; README "GitHub over https"). The guard adds the token; the VM holds none.

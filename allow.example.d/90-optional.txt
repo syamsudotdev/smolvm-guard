@@ -1,0 +1,14 @@
+# smolvm-guard allow list part (syntax: 00-github.txt): one host, *.suffix or a.b.c.d/n per line.
+
+# --- optional: enable only when needed ---
+# api.deepseek.com               # DeepSeek API, for projects that call it
+# downloads.claude.ai            # Claude Code installer
+# mcp.atlassian.com              # remote Atlassian MCP (Freehand cannot use it: OAuth)
+# *.googleapis.com               # only for the Firebase MCP
+# pypi.org                       # no Python project found today
+# files.pythonhosted.org
+# App backend hosts: add them only for e2e flows that need them.
+
+# --- will NOT work through the guard ---
+# An internal company build cache on a private address is denied (plain http, private DNS);
+# local builds then run without the remote cache.

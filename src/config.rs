@@ -20,7 +20,8 @@ pub struct Config {
     pub listen: SocketAddr,
     /// File with the 64-hex-digit decider token; else `SMOLVM_INTERCEPTOR_TOKEN`.
     pub token_file: Option<PathBuf>,
-    /// One exact host or `*.suffix` per line.
+    /// One exact host, `*.suffix` or CIDR per line: a file, or a directory
+    /// whose `*.txt` files the guard merges at start (`Policy::load`).
     pub allow_file: PathBuf,
     /// JSONL decision and request log.
     pub log_file: PathBuf,
