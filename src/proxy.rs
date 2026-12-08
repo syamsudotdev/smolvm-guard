@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
-use http::{Request, Response, StatusCode, Uri, Version};
+use http::{Method, Request, Response, StatusCode, Uri, Version};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::{Either, Full};
 use hyper::body::Incoming;
@@ -23,6 +23,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+use crate::config::Unmatched;
 use crate::log::Record;
 use crate::prelude::Flow;
 use crate::Guard;
@@ -98,12 +99,13 @@ async fn forward(
         reason: None,
         req_bytes: req_bytes.clone(),
     };
-    let refused = context.guard.keys.get(&context.host).is_some_and(|key| {
-        !key.paths.is_empty() && !path_allowed(request.uri().path(), &key.paths)
-    });
-    if refused {
+    let scope = match context.guard.keys.get(&context.host) {
+        Some(key) => key_scope(key, request.method(), request.uri().path()),
+        None => Scope::Key,
+    };
+    if let Scope::Refuse(reason) = scope {
         entry.status = StatusCode::FORBIDDEN.as_u16();
-        entry.reason = Some("path_not_allowed");
+        entry.reason = Some(reason);
         entry.write("request", None);
         let body = Full::new(Bytes::from_static(
             b"smolvm-guard: this path is not allowed for the host key\n",
@@ -112,7 +114,11 @@ async fn forward(
         *response.status_mut() = StatusCode::FORBIDDEN;
         return Ok(response);
     }
-    match send_upstream(&context, request, req_bytes).await {
+    let with_key = scope == Scope::Key;
+    if !with_key {
+        entry.reason = Some("key_skipped_path");
+    }
+    match send_upstream(&context, request, req_bytes, with_key).await {
         Ok(response) => {
             let (mut parts, body) = response.into_parts();
             strip_hop_by_hop(&mut parts.headers);
@@ -141,6 +147,7 @@ async fn send_upstream(
     context: &FlowContext,
     request: Request<Incoming>,
     req_bytes: Arc<AtomicU64>,
+    with_key: bool,
 ) -> Result<Response<Incoming>, &'static str> {
     let guard = &context.guard;
     let key = guard.keys.get(&context.host).ok_or("key_unavailable")?;
@@ -155,7 +162,12 @@ async fn send_upstream(
     ] {
         parts.headers.remove(name);
     }
-    parts.headers.insert(&key.header, key.value.clone());
+    if with_key {
+        parts.headers.insert(&key.header, key.value.clone());
+    } else {
+        // An anonymous read carries no session of the guest either.
+        parts.headers.remove(header::COOKIE);
+    }
     let host = HeaderValue::from_str(&context.host).map_err(|_| "bad_host")?;
     parts.headers.insert(header::HOST, host);
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
@@ -193,6 +205,38 @@ async fn send_upstream(
         .send_request(Request::from_parts(parts, body))
         .await
         .map_err(|_| "upstream_http")
+}
+
+/// How one request on a key-bound host is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    /// With the key.
+    Key,
+    /// Without the key and without the guest's credentials.
+    Anonymous,
+    /// Not at all: 403 with this log reason.
+    Refuse(&'static str),
+}
+
+/// A key without `paths` applies everywhere. With `paths`, a path that hides
+/// its target is refused, a listed path gets the key, and any other path is
+/// refused, or with `unmatched = "anonymous"` read (GET and HEAD only)
+/// without the key, so the guest cannot write with its own credential.
+fn key_scope(key: &crate::BoundKey, method: &Method, path: &str) -> Scope {
+    if key.paths.is_empty() {
+        return Scope::Key;
+    }
+    if !plain_path(path) {
+        return Scope::Refuse("path_not_allowed");
+    }
+    if path_allowed(path, &key.paths) {
+        return Scope::Key;
+    }
+    match key.unmatched {
+        Unmatched::Deny => Scope::Refuse("path_not_allowed"),
+        Unmatched::Anonymous if method == Method::GET || method == Method::HEAD => Scope::Anonymous,
+        Unmatched::Anonymous => Scope::Refuse("anonymous_read_only"),
+    }
 }
 
 /// Whether `path` holds no dot segment, empty segment, backslash or escaped

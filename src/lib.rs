@@ -43,6 +43,7 @@ struct BoundKey {
     value: HeaderValue,
     /// Path prefixes the key may be used for; empty allows every path.
     paths: Vec<String>,
+    unmatched: config::Unmatched,
 }
 
 pub struct Guard {
@@ -246,6 +247,7 @@ fn load_key(spec: &KeySpec) -> anyhow::Result<Option<BoundKey>> {
         header,
         value,
         paths: spec.paths.clone(),
+        unmatched: spec.unmatched,
     }))
 }
 

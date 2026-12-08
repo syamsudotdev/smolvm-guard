@@ -15,7 +15,7 @@ use std::time::Duration;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use smolvm_guard::config::{Config, KeyFormat, KeySpec};
+use smolvm_guard::config::{Config, KeyFormat, KeySpec, Unmatched};
 use smolvm_guard::Guard;
 use smolvm_protocol::mediated_egress::FlowPrelude;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
@@ -1038,7 +1038,11 @@ async fn bad_key_paths_and_formats_are_refused() {
 /// succeed with the key the guard adds.
 async fn start_git_origin(
     root: PathBuf,
-) -> (SocketAddr, String, Arc<std::sync::Mutex<Vec<String>>>) {
+) -> (
+    SocketAddr,
+    String,
+    Arc<std::sync::Mutex<Vec<(String, String)>>>,
+) {
     use http_body_util::{BodyExt, Full};
     let (ca_params, ca_key, ca_pem) = test_ca("git origin CA");
     let issuer = Issuer::new(ca_params, ca_key);
@@ -1086,7 +1090,9 @@ async fn start_git_origin(
                                 .map(|v| v.to_str().unwrap_or("?").to_string())
                                 .collect::<Vec<_>>()
                                 .join(" | ");
-                            seen.lock().unwrap().push(auth.clone());
+                            seen.lock()
+                                .unwrap()
+                                .push((parts.uri.path().to_string(), auth.clone()));
                             if auth != GITHUB_BASIC {
                                 let mut response = http::Response::new(Full::new(
                                     bytes::Bytes::from_static(b"no"),
@@ -1232,7 +1238,7 @@ async fn real_git_clones_and_pushes_through_the_guard_without_a_client_token() {
     let setup = start_guard_with(
         None,
         &[("github.com", origin)],
-        github_keys(),
+        anonymous_keys(),
         Some(&origin_ca),
     )
     .await;
@@ -1320,17 +1326,212 @@ async fn real_git_clones_and_pushes_through_the_guard_without_a_client_token() {
     assert!(!ok, "another repository was reachable with the key");
 
     let auths = seen.lock().unwrap().clone();
-    assert!(auths.len() >= 3, "{auths:?}");
-    assert!(auths.iter().all(|a| a == GITHUB_BASIC), "{auths:?}");
+    let (listed, other): (Vec<_>, Vec<_>) = auths
+        .iter()
+        .partition(|(path, _)| path.starts_with("/example-owner/example-repo.git/"));
+    assert!(listed.len() >= 3, "{auths:?}");
+    assert!(listed.iter().all(|(_, a)| a == GITHUB_BASIC), "{auths:?}");
+    // Anonymous mode: the other repository is read without any credential;
+    // the origin answers 401 and git fails.
+    assert!(
+        !other.is_empty(),
+        "the unlisted read never reached the origin: {auths:?}"
+    );
+    assert!(other.iter().all(|(_, a)| a.is_empty()), "{auths:?}");
     let lines = log_lines(&setup.log, 1).await;
     find(
         &lines,
         &[
             ("event", "request".into()),
             ("path", "/other-owner/other-repo.git/info/refs".into()),
-            ("reason", "path_not_allowed".into()),
+            ("reason", "key_skipped_path".into()),
         ],
     );
     let raw = std::fs::read_to_string(&setup.log).unwrap();
     assert!(!raw.contains(GITHUB_TOKEN) && !raw.contains(&GITHUB_BASIC[6..]));
+}
+
+/// `github_keys` with unlisted reads forwarded anonymously, as the README
+/// recommends.
+fn anonymous_keys() -> Vec<KeySpec> {
+    github_keys()
+        .into_iter()
+        .map(|key| KeySpec {
+            unmatched: Unmatched::Anonymous,
+            ..key
+        })
+        .collect()
+}
+
+fn header_values(head: &str, name: &str) -> Vec<String> {
+    head.lines()
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim().to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anonymous_mode_reads_unlisted_paths_without_any_credential() {
+    let mut origin = start_recording_origin(&["github.com", "api.github.com"]).await;
+    let setup = start_guard_with(
+        None,
+        &[("github.com", origin.addr), ("api.github.com", origin.addr)],
+        anonymous_keys(),
+        Some(&origin.ca_pem),
+    )
+    .await;
+    let guest_headers = format!(
+        "Authorization: {GUEST_BASIC}\r\nCookie: user_session=guest-cookie\r\n\
+         Proxy-Authorization: Basic Z3Vlc3Q6cHJveHk=\r\n"
+    );
+
+    // A listed path still gets the key.
+    let response = guest_request(
+        &setup,
+        "github.com",
+        &format!("GET /example-owner/example-repo.git/info/refs HTTP/1.1\r\nHost: github.com\r\n{guest_headers}\r\n"),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let seen = origin.seen.recv().await.unwrap();
+    assert_eq!(
+        header_values(&seen.head, "authorization"),
+        vec![GITHUB_BASIC.to_string()]
+    );
+
+    // Unlisted reads reach the origin with no credential at all.
+    for (sni, request) in [
+        (
+            "github.com",
+            "GET /tool-owner/tool/releases/download/v1.0.0/tool.tar.gz",
+        ),
+        (
+            "github.com",
+            "HEAD /tool-owner/tool/archive/refs/tags/v1.0.0.tar.gz",
+        ),
+        (
+            "api.github.com",
+            "GET /repos/tool-owner/tool/releases/latest",
+        ),
+    ] {
+        let response = guest_request(
+            &setup,
+            sni,
+            &format!("{request} HTTP/1.1\r\nHost: {sni}\r\n{guest_headers}\r\n"),
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "{request}: {response}"
+        );
+        let seen = origin.seen.recv().await.unwrap();
+        for name in ["authorization", "cookie", "proxy-authorization"] {
+            assert!(
+                header_values(&seen.head, name).is_empty(),
+                "{request}: {name} reached the origin: {}",
+                seen.head
+            );
+        }
+    }
+
+    // Writes outside the paths, and paths that hide their target, are refused.
+    for request in [
+        "POST /attacker/repo.git/git-receive-pack",
+        "PUT /attacker/repo.git/info/refs",
+        "GET /example-owner/example-repo.git/../../attacker/repo.git/info/refs",
+        "GET /tool-owner/tool/%2e%2e/x",
+    ] {
+        let response = guest_request(
+            &setup,
+            "github.com",
+            &format!("{request} HTTP/1.1\r\nHost: github.com\r\ncontent-length: 0\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "{request}: {response}"
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), origin.seen.recv())
+            .await
+            .is_err(),
+        "a refused request reached the origin"
+    );
+
+    let lines = log_lines(&setup.log, 10).await;
+    find(
+        &lines,
+        &[
+            ("event", "request".into()),
+            ("method", "GET".into()),
+            (
+                "path",
+                "/tool-owner/tool/releases/download/v1.0.0/tool.tar.gz".into(),
+            ),
+            ("status", 200.into()),
+            ("reason", "key_skipped_path".into()),
+        ],
+    );
+    find(
+        &lines,
+        &[
+            ("method", "POST".into()),
+            ("status", 403.into()),
+            ("reason", "anonymous_read_only".into()),
+        ],
+    );
+    find(
+        &lines,
+        &[
+            (
+                "path",
+                "/example-owner/example-repo.git/../../attacker/repo.git/info/refs".into(),
+            ),
+            ("status", 403.into()),
+            ("reason", "path_not_allowed".into()),
+        ],
+    );
+    let raw = std::fs::read_to_string(&setup.log).unwrap();
+    for secret in [
+        GITHUB_TOKEN,
+        &GITHUB_BASIC[6..],
+        &GUEST_BASIC[6..],
+        "guest-cookie",
+        "Z3Vlc3Q6cHJveHk=",
+    ] {
+        assert!(!raw.contains(secret), "log contains {secret:?}");
+    }
+}
+
+#[test]
+fn unmatched_is_read_from_the_config_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |unmatched: &str| {
+        let path = dir.path().join("guard.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "allow_file = \"a\"\nlog_file = \"l\"\nca_cert = \"c\"\nca_key = \"k\"\n\
+                 [[key]]\nhost = \"github.com\"\nheader = \"authorization\"\nenv = \"T\"\n{unmatched}"
+            ),
+        )
+        .unwrap();
+        smolvm_guard::config::Config::load(&path)
+    };
+    assert_eq!(
+        write("").unwrap().keys[0].unmatched,
+        Unmatched::Deny,
+        "default"
+    );
+    assert_eq!(
+        write("unmatched = \"deny\"\n").unwrap().keys[0].unmatched,
+        Unmatched::Deny
+    );
+    assert_eq!(
+        write("unmatched = \"anonymous\"\n").unwrap().keys[0].unmatched,
+        Unmatched::Anonymous
+    );
+    assert!(write("unmatched = \"open\"\n").is_err());
 }

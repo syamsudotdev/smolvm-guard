@@ -54,7 +54,8 @@ header = "x-api-key"
 env = "ANTHROPIC_API_KEY"        # or file = "anthropic.key"
 # Optional per key: format = "raw" (prefix + key, the default) or "basic"
 # (Basic base64(user:key), needs user = ...), and paths = ["/prefix/", ...]
-# to allow the key on those path prefixes only (403 and a log line otherwise).
+# to allow the key on those path prefixes only; unmatched = "deny" (403 and
+# a log line, the default) or "anonymous" for any other path.
 ```
 
 When a key is not set, flows to its host are denied with the reason
@@ -103,6 +104,7 @@ format = "basic"
 user = "x-access-token"
 file = "github.token"            # mode 0600; or env = "GITHUB_TOKEN"
 paths = ["/<owner>/<repo>.git/"]
+unmatched = "anonymous"
 
 [[key]]
 host = "api.github.com"
@@ -110,6 +112,7 @@ header = "authorization"
 prefix = "Bearer "
 file = "github.token"
 paths = ["/repos/<owner>/<repo>/"]   # add "/graphql" only if gh needs it
+unmatched = "anonymous"
 ```
 
 Notes:
@@ -125,9 +128,21 @@ Notes:
 - **Path rule:** `paths` keeps the token on the listed repositories, even if
   the token can reach more. Prefixes compare without case, because GitHub
   owner and repository names are case-insensitive. Paths with `..`, `//` or
-  escaped `.`, `/` or `\` are refused. A key-bound host is always
-  terminated by the guard. So with `paths`, other `github.com` paths, such
-  as release downloads of other projects, get 403.
+  escaped `.`, `/` or `\` are refused in both modes.
+- **Other paths:** a key-bound host is always terminated by the guard.
+  `unmatched = "anonymous"` forwards a GET or HEAD outside `paths` without
+  the key, and also removes the guest's `Authorization`, `Proxy-Authorization`
+  and `Cookie`, so tool downloads such as
+  `github.com/<owner>/<repo>/releases/download/...` work as for an anonymous
+  user. Other methods outside `paths` get 403 (`anonymous_read_only`), so the
+  guest cannot write anywhere with its own credential. The log line has the
+  reason `key_skipped_path`. With `unmatched = "deny"` (the default) every
+  path outside `paths` gets 403 (`path_not_allowed`).
+- **Download redirects:** GitHub redirects these downloads to other hosts,
+  which the allow list decides (seen with `curl -sI` on 2026-12-08):
+  `releases/download` to `release-assets.githubusercontent.com`, `raw` to
+  `raw.githubusercontent.com` (both `*.githubusercontent.com`), and
+  `archive` to `codeload.github.com`. `allow.example.txt` lists them.
 - **Guest trust:** git uses the system bundle or `SSL_CERT_FILE` /
   `GIT_SSL_CAINFO`. smolvm `--extra-ca-roots ca.pem` appends the guard CA to
   `/run/smolvm/ca-bundle.pem` and sets those variables (smolvm

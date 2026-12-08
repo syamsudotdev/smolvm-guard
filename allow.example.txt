@@ -6,6 +6,7 @@
 github.com
 api.github.com
 *.githubusercontent.com          # release assets, raw scripts, Homebrew bottles (host varies per asset)
+codeload.github.com              # archive tarballs: github.com/<o>/<r>/archive/... redirects here
 # NOTE: git over SSH (git@github.com, port 22, no SNI) is denied. Use https remotes instead:
 #         git remote set-url origin https://github.com/<owner>/<repo>.git
 #       and bind github.com and api.github.com to a token in guard.toml ([[key]] with

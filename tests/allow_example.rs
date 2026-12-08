@@ -41,6 +41,12 @@ fn the_template_allows_the_expected_hosts() {
         ("objects.githubusercontent.com", Route::Splice), // *.githubusercontent.com
         ("githubusercontent.com", Route::Deny),         // the suffix form excludes the apex
         ("dl.google.com", Route::Splice),
+        // Redirect targets of github.com downloads, seen with curl -sI on
+        // 2026-12-08: releases/download -> release-assets.githubusercontent.com,
+        // raw -> raw.githubusercontent.com, archive -> codeload.github.com.
+        ("release-assets.githubusercontent.com", Route::Splice),
+        ("raw.githubusercontent.com", Route::Splice),
+        ("codeload.github.com", Route::Splice),
         ("example.com", Route::Deny),
     ];
     let wrong: Vec<String> = rows

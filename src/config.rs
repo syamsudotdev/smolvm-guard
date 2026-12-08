@@ -58,6 +58,21 @@ pub struct KeySpec {
     /// Path prefixes the key may be used for; empty allows every path.
     #[serde(default)]
     pub paths: Vec<String>,
+    /// What happens to a request outside `paths`.
+    #[serde(default)]
+    pub unmatched: Unmatched,
+}
+
+/// What the guard does with a request outside a key's `paths`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Unmatched {
+    /// Answer 403.
+    #[default]
+    Deny,
+    /// Forward GET and HEAD without the key and without the guest's
+    /// credentials; answer 403 to any other method.
+    Anonymous,
 }
 
 /// How a key becomes a header value.
