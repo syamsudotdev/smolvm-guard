@@ -111,18 +111,121 @@ cp -r allow.example.d allow.d
 parts hold the entries of the former single-file template plus `claude.ai`
 and `platform.claude.com`.
 
-Start the machine with every TCP flow sent to the guard. Give the guest the
-guard CA (`ca.pem`) so that it trusts the guard certificates:
+## Freehand in smolvm
 
-Start the guard before the machine. It merges `allow.d/` when it starts, so
-restart it to apply a changed part.
+`scripts/freehand-smolvm.sh` starts the guard and then the Freehand machine,
+so the current `allow.d/*.txt` parts merge at every start:
 
 ```sh
-target/release/smolvm-guard guard.toml &
-export SMOLVM_INTERCEPTOR_TOKEN=$(cat token)
-# machine egressRules: [{"transport":"tcp","action":"redirect"}]
-smolvm machine start --name worker --mediated-egress --egress-interceptor 127.0.0.1:43123
+scripts/freehand-smolvm.sh start [--project DIR]   # guard (restarted), then machine
+scripts/freehand-smolvm.sh login                   # claude auth login in the machine
+scripts/freehand-smolvm.sh status
+scripts/freehand-smolvm.sh stop                    # machine, then guard
+smolvm machine exec --name freehand -it -- freehand
 ```
+
+### One-time setup
+
+The state directory is `~/.local/state/freehand-smolvm` (set
+`FREEHAND_SMOLVM_HOME` to change it). On a Linux host with `/dev/kvm` and
+smolvm 1.40.6:
+
+```sh
+cargo build --release --locked --manifest-path smolvm-guard/Cargo.toml
+state=~/.local/state/freehand-smolvm
+mkdir -p "$state/guard"
+cp smolvm-guard/freehand-guard.example.toml "$state/guard/guard.toml"
+cp -r smolvm-guard/allow.example.d "$state/guard/allow.d"   # then delete the parts you do not need
+docker build -f freehand-kit/freehand-kit.dockerfile -t freehand-kit:smolvm freehand-kit/
+docker save freehand-kit:smolvm -o "$state/freehand-kit.tar"
+```
+
+smolvm boots a `docker save` or OCI archive given as `--image ./file.tar`
+(smolvm `AGENTS.md`, "Local container images"). It caches the archive by
+hash and resolves it again at `machine start`, so a new `docker save`
+applies at the next start. The example config is subscription mode
+(`key = []`); its comments show API key mode.
+
+### What `start` does
+
+1. Preflight: `smolvm`, the guard binary, `guard.toml` (with the fixed
+   `listen`, `token_file`, `allow_file`, `log_file`, `ca_cert` lines),
+   `allow.d/`, the image archive, and read and write access to `/dev/kvm`.
+   A missing part stops with a message and exit code 1.
+2. The guard restarts. The script waits until it listens on
+   `127.0.0.1:43123` and has logged `allow_merged`, and prints the count of
+   each part. A bad line stops the start with the guard's
+   `allow.d/<part> line N:` error, and smolvm is not called. The pid and the
+   guard's stderr are in `run/`; `guard/token` is created once (0600).
+3. The machine is created once (`machine create`), then started with
+   `--mediated-egress --egress-interceptor 127.0.0.1:43123` and the token in
+   `SMOLVM_INTERCEPTOR_TOKEN`. A running machine keeps running and uses the
+   restarted guard. After start, the script runs the Docker Sandboxes
+   lifecycle hooks of `freehand-kit.yaml` by hand: `chown` of the state
+   folder as root, then `freehand-setup` as `agent`.
+
+The machine has `--net --net-backend virtio-net` and no egress rules: in
+mediated mode every TCP flow that matches no rule goes to the guard
+(smolvm `docs/mediated-egress.md` line 32;
+`crates/smolvm-network/src/tcp_relay.rs:636`), and mediated mode needs
+virtio-net. smolvm's CLI has no flag for `egressRules`; the HTTP API does.
+
+| Mount | Host | Guest | Mode |
+|---|---|---|---|
+| Project | `--project DIR` (default: the current folder) | `/workspace` | read-write |
+| Freehand state, Claude login | `$state/freehand` (0700) | `/home/agent/.freehand` (`uid=1000,gid=1000`) | read-write |
+| Guard CA | `$state/trust/ca.pem` (a copy) | `/opt/smolvm-guard/ca.pem` | read-only |
+
+The mounts are fixed when the machine is created. `start` with another
+project refuses and names the mounted one; stop the machine and run
+`smolvm machine delete --name freehand --force` to change it. The state
+folder is a host folder, so Freehand state and the Claude login survive
+`machine stop`, `machine delete` and a new image.
+
+**Guest trust:** `--extra-ca-roots` puts the guard CA into
+`/run/smolvm/ca-bundle.pem` and sets `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`,
+`GIT_SSL_CAINFO` and similar for a machine without credentials. smolvm's
+source does not reject it with an egress interceptor
+(`src/agent/manager.rs:4596-4613`, `src/agent/launcher.rs:3045-3073`,
+`src/credentials.rs:2905-2918`). This is read from the source; the VM
+journey below confirms it on a real machine. The read-only CA mount is the
+fallback: `git config --global http.sslCAInfo /opt/smolvm-guard/ca.pem`.
+
+### Claude login
+
+`scripts/freehand-smolvm.sh login` runs
+`smolvm machine exec --name freehand -it -- claude auth login` (`-i`/`-t`:
+smolvm `AGENTS.md`, "Key Flags"). It refuses when the machine is not
+running. Claude Code keeps the login in
+`CLAUDE_CONFIG_DIR=/home/agent/.freehand/claude`, which is on the host
+state folder. With `key = []`, the guard splices `api.anthropic.com`,
+`claude.ai` and `platform.claude.com`, so the login stays in the machine.
+
+Instead of the login, run `claude setup-token` on a computer with a browser
+and pass the token into each Freehand run:
+
+```sh
+smolvm machine exec --name freehand -it -e "CLAUDE_CODE_OAUTH_TOKEN=$CLAUDE_CODE_OAUTH_TOKEN" -- freehand
+```
+
+### VM journey (manual, on a host with /dev/kvm)
+
+Initial state: the one-time setup is done, `allow.d/` holds the template
+parts without changes, no machine `freehand` exists, and a project folder
+`~/Projects/demo` exists. Log: `$state/guard/guard.jsonl`.
+
+| # | Action | Expected result | Failure condition |
+|---|---|---|---|
+| 1 | `cd ~/Projects/demo && scripts/freehand-smolvm.sh start` (path to the script) | `guard: allow.d/... N entries` lines, then smolvm creates and starts the machine; exit 0 | non-zero exit, or no `allow_merged` line in the log |
+| 2 | `smolvm machine exec --name freehand -- sh -c 'grep -c BEGIN /run/smolvm/ca-bundle.pem; echo $SSL_CERT_FILE'` | a count of at least 1 more than the image bundle, and `/run/smolvm/ca-bundle.pem` | no bundle or no variable: the extra roots do not work with mediated egress; use the fallback CA mount |
+| 3 | `smolvm machine exec --name freehand -- curl -sS -o /dev/null -w '%{http_code}\n' https://registry.npmjs.org/` | `200`; the log has `"host":"registry.npmjs.org","verdict":"redirect","reason":"allow_list"` with `resolved` | no 200, or no log line |
+| 4 | `smolvm machine exec --name freehand -- curl -sS -m 10 https://example.org/` | curl fails; the log has `"host":"example.org","verdict":"deny","reason":"not_allowed"` | curl gets a page, or no deny line |
+| 5 | `smolvm machine exec --name freehand -- sh -c 'echo from-guest > /workspace/guest-file.txt'`, then `cat ~/Projects/demo/guest-file.txt` on the host | `from-guest` on the host | the file is missing on the host |
+| 6 | `scripts/freehand-smolvm.sh login`; open the address in a browser, sign in, paste the code | `claude auth login` reports success; `$state/freehand/claude/` holds the login files on the host | the login fails, or the folder stays empty |
+| 7 | `smolvm machine exec --name freehand -it -- freehand --provider claude-agent -p 'Reply with the word ok'` | Freehand answers; the log has `"host":"api.anthropic.com","reason":"allow_list"` (splice, no key) | an auth error, or a `key_bound` line for api.anthropic.com |
+| 8 | `scripts/freehand-smolvm.sh stop`, then `scripts/freehand-smolvm.sh start` | stop prints `stopped`; the second start starts the machine without `machine create` | an error, or the guard still runs after stop |
+| 9 | Repeat step 7 without `login` | Freehand answers again with the same login | Claude Code asks for a login |
+| 10 | Add a part `allow.d/60-test.txt` with `example.org`, then `scripts/freehand-smolvm.sh start`, then step 4 | start prints `guard: allow.d/60-test.txt 1 entries`; curl now gets a page | no line for the part, or curl still fails |
 
 ## GitHub over https
 
@@ -196,9 +299,10 @@ Notes:
 - **Guest trust:** git uses the system bundle or `SSL_CERT_FILE` /
   `GIT_SSL_CAINFO`. smolvm `--extra-ca-roots ca.pem` appends the guard CA to
   `/run/smolvm/ca-bundle.pem` and sets those variables (smolvm
-  `docs/credential-substitution.md`, "Extra CA roots"). The smolvm docs do
-  not say whether this works with mediated egress (Unknown). Otherwise run
-  `git config --global http.sslCAInfo /path/to/guard-ca.pem` in the guest.
+  `docs/credential-substitution.md`, "Extra CA roots"). With mediated
+  egress this is supported per smolvm's source ("Freehand in smolvm", Guest
+  trust). Otherwise run
+  `git config --global http.sslCAInfo /opt/smolvm-guard/ca.pem` in the guest.
 - **gh:** `gh` sends no request without a token, so set a placeholder such
   as `GH_TOKEN=guard-adds-the-token` in the guest. The guard replaces it.
 - **Large pushes:** request bodies stream to GitHub without buffering, and
@@ -208,6 +312,7 @@ Notes:
 
 ```sh
 cargo test                                   # prelude vectors, verdict table, gateway flow
+bash ../tests/freehand-smolvm.sh             # start script with a fake smolvm (repository root: tests/)
 scripts/smolvm-guard-e2e.sh --host-only      # built binary, fake gateway, no VM
 scripts/smolvm-guard-e2e.sh                  # real smolvm 1.40.6 VM; needs /dev/kvm
 ```
@@ -222,5 +327,5 @@ scripts/smolvm-guard-e2e.sh                  # real smolvm 1.40.6 VM; needs /dev
 - Log writes are synchronous. A slow disk slows every decision.
 - HTTP/2 to the guest and WebSocket upgrades are not supported. The guard
   offers HTTP/1.1 only.
-- The smolvm docs do not say whether `--extra-ca-roots` works with mediated
-  egress. The VM mode of the e2e script records the result.
+- `--extra-ca-roots` with mediated egress is supported per smolvm's source,
+  not yet confirmed on a VM (step 2 of the VM journey).

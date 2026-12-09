@@ -1,0 +1,24 @@
+# smolvm-guard configuration for scripts/freehand-smolvm.sh. Copy it to
+# ~/.local/state/freehand-smolvm/guard/guard.toml. The script requires the
+# listen, token_file, allow_file, log_file and ca_cert lines as written here.
+listen = "127.0.0.1:43123"
+token_file = "token"
+allow_file = "allow.d"
+log_file = "guard.jsonl"
+ca_cert = "ca.pem"
+ca_key = "ca-key.pem"
+
+# Claude subscription mode (the default here): the guard binds no key, so it
+# splices api.anthropic.com, claude.ai and platform.claude.com and the login
+# stays in the machine. README "Claude subscription mode".
+key = []
+
+# API key mode: delete `key = []` above. The guard then binds api.anthropic.com
+# (x-api-key from ANTHROPIC_API_KEY) and api.openai.com (Bearer from
+# OPENAI_API_KEY), read from the environment of `freehand-smolvm.sh start`.
+# Or list your own tables, for example a key file:
+#
+# [[key]]
+# host = "api.anthropic.com"
+# header = "x-api-key"
+# file = "anthropic.key"          # mode 0600
