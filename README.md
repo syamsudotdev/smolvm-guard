@@ -157,7 +157,7 @@ Optional:
 | `SVM_IMAGE_HINT` | empty | Text for the missing-image message |
 | `SVM_WEB_PORT` | empty | Host and guest web port |
 | `SVM_WEB_PORT_VAR` | empty | Env var name shown in the busy-port hint |
-| `SVM_WEB_CMD` | empty | Array: the argv after `machine exec --name <name>` |
+| `SVM_WEB_CMD` | empty | Array: the web command, run as `machine exec --name <name> -w $SVM_PROJECT_MOUNT -- <argv>` |
 | `SVM_WEB_LABEL` | `the web command` | Name used in the web messages |
 
 Each `SVM_SEEDS` entry is seeded once from the image in one `machine run`, in
@@ -188,6 +188,7 @@ it:
 | `svm_hook_prepare` | Each start after seeding, before the running-machine early return |
 | `svm_hook_started` | After `machine start` only |
 | `svm_web_url WEB_OUT_FILE` | Reads the web URL; the default reads the JSON `url` field |
+| `svm_usage` | On a bad `start` or `serve` argument; prints the usage and exits (2). Without it the library exits 1 with an error |
 
 A product may redefine `svm_web_url` after sourcing the library.
 
@@ -242,9 +243,17 @@ exits 0 on SIGTERM; it exits 1 when a child ends.
 
 ### Users
 
-`freehand-sandbox` runs Freehand and `openchamber-isolated` runs OpenChamber
-on this library. Both are thin product scripts: they set the variables, define
-their hooks and keep their own dispatch.
+`freehand-sandbox` runs Freehand on this library, and `openchamber-isolated`
+moves OpenChamber to it. Each is a thin product script: it sets the variables,
+defines its hooks and keeps its own dispatch.
+
+A product repository adds this repository as a Git submodule, so Git pins the
+exact commit, and sources `smolvm-guard/scripts/smolvm-lib.sh`:
+
+```sh
+git submodule add https://github.com/syamsudotdev/smolvm-guard.git smolvm-guard
+git clone --recurse-submodules <product repository>   # or: git submodule update --init
+```
 
 ## GitHub over https
 

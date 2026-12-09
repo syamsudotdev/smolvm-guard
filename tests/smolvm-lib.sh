@@ -79,7 +79,7 @@ EOF
 cat >"$tmp/bin/smolvm" <<'EOF'
 #!/usr/bin/env bash
 guard=down
-pid=$(cat "$DEMO_SOLVM_HOME/run/guard.pid" 2>/dev/null) && kill -0 "$pid" 2>/dev/null && guard=up
+pid=$(cat "$DEMO_SMOLVM_HOME/run/guard.pid" 2>/dev/null) && kill -0 "$pid" 2>/dev/null && guard=up
 printf '%s|%s|%s\n' "$guard" "$*" "${SMOLVM_INTERCEPTOR_TOKEN:-}" >>"$FAKE_DIR/calls"
 case "$1 $2" in
   "machine status")
@@ -133,10 +133,10 @@ EOF
 chmod +x "$tmp/bin/smolvm"
 
 export PATH="$tmp/bin:$PATH" FAKE_DIR=$fake FAKE_WEB_PORT=$web_port \
-  DEMO_SOLVM_HOME=$home DEMO_SOLVM_ADDR=$addr DEMO_SOLVM_IMAGE=$image \
-  DEMO_SOLVM_KVM=$tmp/kvm SMOLVM_GUARD_BIN=$guard_bin DEMO_SOLVM_WEB_PORT=$web_port \
-  DEMO_SOLVM_NAME=demo
-unset SMOLVM_PUBLISH_ADDR DEMO_SOLVM_SEEDS DEMO_SOLVM_CREATE_ARGS DEMO_SOLVM_HOOK_LOG DEMO_SOLVM_URL_FIXED
+  DEMO_SMOLVM_HOME=$home DEMO_SMOLVM_ADDR=$addr DEMO_SMOLVM_IMAGE=$image \
+  DEMO_SMOLVM_KVM=$tmp/kvm SMOLVM_GUARD_BIN=$guard_bin DEMO_SMOLVM_WEB_PORT=$web_port \
+  DEMO_SMOLVM_NAME=demo
+unset SMOLVM_PUBLISH_ADDR DEMO_SMOLVM_SEEDS DEMO_SMOLVM_CREATE_ARGS DEMO_SMOLVM_HOOK_LOG DEMO_SMOLVM_URL_FIXED
 run() { (cd "$project" && bash "$script" "$@") >"$tmp/out" 2>&1; }
 calls() { cat "$fake/calls" 2>/dev/null || true; }
 reset_calls() { : >"$fake/calls"; rm -f "$fake/seed-runs"; }
@@ -155,7 +155,7 @@ start_serve() {
 
 # 1. Preflight: a missing /dev/kvm stops the start before any smolvm call.
 reset_calls
-if DEMO_SOLVM_KVM=$tmp/no-kvm run start; then fail "preflight: start ran without /dev/kvm"
+if DEMO_SMOLVM_KVM=$tmp/no-kvm run start; then fail "preflight: start ran without /dev/kvm"
 elif [[ -n $(calls) ]] || ! grep -q "no-kvm" "$tmp/out"; then fail "preflight: $(cat "$tmp/out") / $(calls)"
 else pass "preflight refuses a missing /dev/kvm before any smolvm call"; fi
 
@@ -371,10 +371,10 @@ if [[ -z $missing ]]; then pass "example guard config: required lines and subscr
 else fail "example guard config misses:$missing"; fi
 
 # (e) A redefined svm_web_url decides web.url.
-export DEMO_SOLVM_URL_FIXED="http://127.0.0.1:$web_port/custom"
+export DEMO_SMOLVM_URL_FIXED="http://127.0.0.1:$web_port/custom"
 start_serve
 if wait_for web_ready 300; then
-  if [[ $(cat "$home/run/web.url") == "$DEMO_SOLVM_URL_FIXED" && $(stat -c %a "$home/run/web.url") == 600 ]]; then
+  if [[ $(cat "$home/run/web.url") == "$DEMO_SMOLVM_URL_FIXED" && $(stat -c %a "$home/run/web.url") == 600 ]]; then
     pass "(e) a redefined svm_web_url decides web.url"
   else fail "(e) web.url: $(cat "$home/run/web.url" 2>&1)"; fi
   kill -TERM "$serve_pid" 2>/dev/null || true
@@ -382,7 +382,7 @@ if wait_for web_ready 300; then
   wait "$serve_pid" 2>/dev/null || true
 else fail "(e) serve did not become ready: $(cat "$tmp/serve.out")"; kill -9 "$serve_pid" 2>/dev/null || true; fi
 serve_pid=''
-unset DEMO_SOLVM_URL_FIXED
+unset DEMO_SMOLVM_URL_FIXED
 
 # (a) A missing required variable stops svm_init with its name and no smolvm
 #     call.
@@ -404,8 +404,8 @@ web2=$(free_port)
 setup_state "$h2" "$addr2"
 rm -f "$fake/exists" "$fake/running"
 reset_calls
-if DEMO_SOLVM_HOME=$h2 DEMO_SOLVM_ADDR=$addr2 DEMO_SOLVM_WEB_PORT=$web2 DEMO_SOLVM_NAME=demo2 \
-  DEMO_SOLVM_SEEDS="home:/home/agent sdk:/opt/sdk" run start; then
+if DEMO_SMOLVM_HOME=$h2 DEMO_SMOLVM_ADDR=$addr2 DEMO_SMOLVM_WEB_PORT=$web2 DEMO_SMOLVM_NAME=demo2 \
+  DEMO_SMOLVM_SEEDS="home:/home/agent sdk:/opt/sdk" run start; then
   seed_runs=$(grep -c -- '|machine run ' "$fake/calls" 2>/dev/null || true)
   seed_line=$(grep -- '|machine run ' "$fake/calls" 2>/dev/null || true)
   create_line=$(grep -- '|machine create ' "$fake/calls" 2>/dev/null || true)
@@ -416,8 +416,8 @@ if DEMO_SOLVM_HOME=$h2 DEMO_SOLVM_ADDR=$addr2 DEMO_SOLVM_WEB_PORT=$web2 DEMO_SOL
     pass "(b) two seeds: one seed run, mounts in array order"
   else fail "(b) seeds: runs $seed_runs seed $seed_line create $create_line"; fi
 else fail "(b) start failed: $(cat "$tmp/out")"; fi
-DEMO_SOLVM_HOME=$h2 DEMO_SOLVM_ADDR=$addr2 DEMO_SOLVM_WEB_PORT=$web2 DEMO_SOLVM_NAME=demo2 \
-  DEMO_SOLVM_SEEDS="home:/home/agent sdk:/opt/sdk" run stop || true
+DEMO_SMOLVM_HOME=$h2 DEMO_SMOLVM_ADDR=$addr2 DEMO_SMOLVM_WEB_PORT=$web2 DEMO_SMOLVM_NAME=demo2 \
+  DEMO_SMOLVM_SEEDS="home:/home/agent sdk:/opt/sdk" run stop || true
 
 # (c) SVM_CREATE_ARGS land after the mounts and before `--`.
 h3=$tmp/h3
@@ -426,15 +426,15 @@ web3=$(free_port)
 setup_state "$h3" "$addr3"
 rm -f "$fake/exists" "$fake/running"
 reset_calls
-if DEMO_SOLVM_HOME=$h3 DEMO_SOLVM_ADDR=$addr3 DEMO_SOLVM_WEB_PORT=$web3 DEMO_SOLVM_NAME=demo3 \
-  DEMO_SOLVM_CREATE_ARGS="--nested --auto-ports-exclude 5037" run start; then
+if DEMO_SMOLVM_HOME=$h3 DEMO_SMOLVM_ADDR=$addr3 DEMO_SMOLVM_WEB_PORT=$web3 DEMO_SMOLVM_NAME=demo3 \
+  DEMO_SMOLVM_CREATE_ARGS="--nested --auto-ports-exclude 5037" run start; then
   create_line=$(grep -- '|machine create ' "$fake/calls" 2>/dev/null || true)
   if [[ $create_line == *"$h3/trust:/opt/smolvm-guard:ro --nested --auto-ports-exclude 5037 -- sh -c"* ]]; then
     pass "(c) SVM_CREATE_ARGS land after the mounts and before --"
   else fail "(c) create args: $create_line"; fi
 else fail "(c) start failed: $(cat "$tmp/out")"; fi
-DEMO_SOLVM_HOME=$h3 DEMO_SOLVM_ADDR=$addr3 DEMO_SOLVM_WEB_PORT=$web3 DEMO_SOLVM_NAME=demo3 \
-  DEMO_SOLVM_CREATE_ARGS="--nested --auto-ports-exclude 5037" run stop || true
+DEMO_SMOLVM_HOME=$h3 DEMO_SMOLVM_ADDR=$addr3 DEMO_SMOLVM_WEB_PORT=$web3 DEMO_SMOLVM_NAME=demo3 \
+  DEMO_SMOLVM_CREATE_ARGS="--nested --auto-ports-exclude 5037" run stop || true
 
 # (d) Hooks: seeded once with the seed folder, prepare on every start, started
 #     only after `machine start`.
@@ -446,8 +446,8 @@ rm -f "$fake/exists" "$fake/running"
 hooks=$tmp/hooks
 : >"$hooks"
 hook_run() {
-  DEMO_SOLVM_HOME=$h4 DEMO_SOLVM_ADDR=$addr4 DEMO_SOLVM_WEB_PORT=$web4 DEMO_SOLVM_NAME=demo4 \
-    DEMO_SOLVM_HOOK_LOG=$hooks run "$@"
+  DEMO_SMOLVM_HOME=$h4 DEMO_SMOLVM_ADDR=$addr4 DEMO_SMOLVM_WEB_PORT=$web4 DEMO_SMOLVM_NAME=demo4 \
+    DEMO_SMOLVM_HOOK_LOG=$hooks run "$@"
 }
 count() { grep -c "^$1" "$hooks" 2>/dev/null || true; }
 if hook_run start; then
@@ -462,5 +462,13 @@ if hook_run start; then
     pass "(d) hooks: seeded once with the seed folder, prepare on every start, started only after machine start"
   else fail "(d) hooks: ok $ok1 $ok2 $ok3 log: $(cat "$hooks")"; fi
 else fail "(d) start failed: $(cat "$tmp/out")"; fi
+
+# (g) A bad start argument calls the product's svm_usage: exit 2, the usage
+#     text, and no smolvm call.
+reset_calls
+run start --bogus && rc=0 || rc=$?
+if [[ $rc == 2 && ! -s $fake/calls ]] && grep -qF 'examples/demo-smolvm.sh start [--project DIR]' "$tmp/out"; then
+  pass "(g) a bad argument prints the product usage and exits 2 before any smolvm call"
+else fail "(g) bad argument: rc $rc out $(cat "$tmp/out") calls $(calls)"; fi
 
 exit "$failed"

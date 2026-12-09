@@ -9,7 +9,8 @@
 # trap and prints nothing.
 #
 # A thin product script sets the config variables, may define the optional
-# hooks (svm_hook_seeded, svm_hook_prepare, svm_hook_started, svm_web_url),
+# hooks (svm_hook_seeded, svm_hook_prepare, svm_hook_started, svm_web_url,
+# svm_usage),
 # keeps its own usage text and its own `case ${1:-} in ... esac` dispatch.
 #
 # State below SVM_HOME:
@@ -100,9 +101,9 @@ svm_preflight() {
   # (src/network/auto_ports.rs:265-273 at v1.40.6).
   [[ -z ${SMOLVM_PUBLISH_ADDR+x} ]] || svm_die "unset SMOLVM_PUBLISH_ADDR; the web UI stays on 127.0.0.1"
   command -v smolvm >/dev/null || svm_die "smolvm is not on PATH (install smolvm 1.40.6)"
-  [[ -x $SVM_GUARD_BIN ]] || svm_die "no guard binary at $SVM_GUARD_BIN; build it with cargo build --release --locked"
-  [[ -f $SVM_GUARD_DIR/guard.toml ]] || svm_die "no $SVM_GUARD_DIR/guard.toml; create it from ${SVM_GUARD_EXAMPLE:-the example guard config}"
-  [[ -d $SVM_GUARD_DIR/allow.d ]] || svm_die "no $SVM_GUARD_DIR/allow.d/; copy ${SVM_ALLOW_EXAMPLE:-the example allow list} there, then delete the parts you do not need"
+  [[ -x $SVM_GUARD_BIN ]] || svm_die "no guard binary at $SVM_GUARD_BIN; run: cargo build --release --locked --manifest-path $SVM_LIB_REPO/Cargo.toml"
+  [[ -f $SVM_GUARD_DIR/guard.toml ]] || svm_die "no $SVM_GUARD_DIR/guard.toml; run: mkdir -p $SVM_GUARD_DIR && cp ${SVM_GUARD_EXAMPLE:-$SVM_LIB_REPO/examples/guard.example.toml} $SVM_GUARD_DIR/guard.toml"
+  [[ -d $SVM_GUARD_DIR/allow.d ]] || svm_die "no $SVM_GUARD_DIR/allow.d/; run: cp -r $SVM_ALLOW_EXAMPLE $SVM_GUARD_DIR/allow.d, then delete the parts you do not need"
   [[ -r $SVM_KVM && -w $SVM_KVM ]] || svm_die "no read and write access to $SVM_KVM (smolvm needs KVM)"
   [[ -f $SVM_IMAGE ]] || svm_die "no image archive at $SVM_IMAGE; ${SVM_IMAGE_HINT:-build the image archive}"
   local line
@@ -161,17 +162,24 @@ svm_machine_state() {
   svm_say "$out" | sed -n -E 's/.*"state" *: *"([a-z]+)".*/\1/p' | head -n1
 }
 
+# Refuses a bad argument: the product's svm_usage when it is defined (it
+# prints the usage and exits), else an error.
+_svm_bad_args() {
+  _svm_call_hook svm_usage
+  svm_die "$1"
+}
+
 # Parses [--project DIR] into SVM_PROJECT; the default is the current folder.
 svm_parse_project() {
   SVM_PROJECT=$PWD
   while (($#)); do
     case $1 in
       --project)
-        [[ $# -ge 2 ]] || svm_die "no value for --project"
+        [[ $# -ge 2 ]] || _svm_bad_args "no value for --project"
         SVM_PROJECT=$2
         shift 2
         ;;
-      *) svm_die "unknown argument: $1" ;;
+      *) _svm_bad_args "unknown argument: $1" ;;
     esac
   done
   [[ -d $SVM_PROJECT ]] || svm_die "no project folder $SVM_PROJECT"
