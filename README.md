@@ -223,10 +223,10 @@ survive `machine stop` and `machine start` and are lost at
 ### Web UI
 
 `serve` runs the foreground `freehand web --port 43124 --json` in the
-machine, with `-w /workspace`, through the kit launcher
-`/opt/freehand/bin/freehand`, so the `claude-agent` provider is there
-(`freehand web --background` starts a server without the provider; see the
-root `README.md`). Set `FREEHAND_SMOLVM_WEB_PORT` for another port.
+machine, with `-w /workspace`, through the kit wrapper
+`/opt/freehand/bin/freehand`. The plugin seam of the Freehand fork loads the
+`claude-agent` provider there, and in `freehand web --background` too (see
+the root `README.md`). Set `FREEHAND_SMOLVM_WEB_PORT` for another port.
 
 - **Bind and token (Freehand 0.1.4 `freehand/server.py`):** the server
   listens on `127.0.0.1` only (line 1272). Every request needs the token
