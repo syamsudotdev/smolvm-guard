@@ -62,6 +62,23 @@ env = "ANTHROPIC_API_KEY"        # or file = "anthropic.key"
 When a key is not set, flows to its host are denied with the reason
 `key_unavailable`.
 
+### Claude subscription mode
+
+A Claude subscription login must stay in the guest: the guard must not hold
+or set it (<https://code.claude.com/docs/en/legal-and-compliance>). A
+key-bound `api.anthropic.com` removes the guest's `authorization` header, so
+the login does not work in that mode. For subscription mode, set no key for
+`api.anthropic.com`:
+
+```toml
+key = []                         # or [[key]] tables without api.anthropic.com
+```
+
+Keep `api.anthropic.com`, `claude.ai` and `platform.claude.com` in the allow
+list (`allow.example.d/50-ai-and-mcp.txt`). The guard then splices them
+without terminating TLS. Remove `key = []` to go back to API key mode.
+`tests/allow_example.rs` checks both modes.
+
 ### Allow list directory
 
 `allow_file` may name one file or a directory. For a directory, the guard
@@ -91,7 +108,8 @@ cp -r allow.example.d allow.d
 ```
 
 `tests/allow_example.rs` checks that each template line parses and that the
-parts hold the entries of the former single-file template.
+parts hold the entries of the former single-file template plus `claude.ai`
+and `platform.claude.com`.
 
 Start the machine with every TCP flow sent to the guard. Give the guest the
 guard CA (`ca.pem`) so that it trusts the guard certificates:
