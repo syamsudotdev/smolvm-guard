@@ -228,13 +228,18 @@ machine, with `-w /workspace`, through the kit launcher
 (`freehand web --background` starts a server without the provider; see the
 root `README.md`). Set `FREEHAND_SMOLVM_WEB_PORT` for another port.
 
-- **Bind and token (Freehand 0.1.3 `freehand/server.py`):** the server
-  listens on `127.0.0.1` only (line 1222). Every request needs the token
+- **Bind and token (Freehand 0.1.4 `freehand/server.py`):** the server
+  listens on `127.0.0.1` only (line 1272). Every request needs the token
   that the server makes at each start (`secrets.token_urlsafe(24)`, line
-  237); the address `http://127.0.0.1:<port>/?token=...` sets it as an
-  `HttpOnly`, `SameSite=Strict` cookie (lines 808-813). The `Host` header
-  must be `127.0.0.1:<port>` or `localhost:<port>` of its own port (lines
-  745-750), so the host port must equal the guest port.
+  239). The address `http://127.0.0.1:<port>/?token=...` gives it to the
+  page once, and sets no cookie (Freehand #289). The page
+  (`freehand/web/auth.js`) keeps the token in the browser storage of this
+  origin, removes it from the address bar, and sends it as
+  `Authorization: Bearer` with each API request (lines 785-801). Images,
+  PDFs and the event stream use path-scoped tickets that end 30 minutes
+  after the page last asked (lines 64-65, 251-276). The `Host` header must
+  be `127.0.0.1:<port>` or `localhost:<port>` of its own port (lines
+  777-783), so the host port must equal the guest port.
 - **Port forward:** `machine create --auto-ports`. smolvm's `-p` connects to
   the guest's virtio-net address, so a server on guest `127.0.0.1` gets
   nothing (smolvm v1.40.6 `src/cli/port_listen.rs:3-6`). `--auto-ports`
@@ -260,8 +265,14 @@ root `README.md`). Set `FREEHAND_SMOLVM_WEB_PORT` for another port.
   until the port answers.
 - **Address:** `scripts/freehand-smolvm.sh url` prints the address with the
   token from `run/web.url` (0600). The token changes at each start of the
-  service; open the new address after a restart. The service output (the
-  journal) does not hold the token.
+  service; open the new address after a restart. A page from before the
+  restart says that its server has restarted. After you open the address,
+  the browser keeps the token for `http://127.0.0.1:43124` until the next
+  restart, so a link to that origin without the token, for example
+  `http://127.0.0.1:43124/#<session id>`, also opens. The service output
+  (the journal) does not hold the token. `tests/claude-agent-commands.py`
+  (L7) checks the address of `freehand web --json` against a real 0.1.4
+  server.
 
 ### Run as a systemd user service
 
