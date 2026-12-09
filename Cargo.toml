@@ -2,7 +2,7 @@
 name = "smolvm-guard"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0"
+license = "MIT"
 description = "Host egress guard for smolvm mediated egress: decide, log, and add API keys"
 publish = false
 
