@@ -111,12 +111,140 @@ cp -r allow.example.d allow.d
 parts hold the entries of the former single-file template plus `claude.ai`
 and `platform.claude.com`.
 
-## Freehand in smolvm
+## Runner library
 
-`scripts/freehand-smolvm.sh` runs Freehand in a smolvm machine behind this
-guard. The root `README.md` describes the setup, the commands, the web UI,
-the systemd service, the mounts, guest trust, and the VM journey.
-`freehand-guard.example.toml` is the guard configuration for that script.
+`scripts/smolvm-lib.sh` is a generic sourced library that runs one program in
+a smolvm machine behind this guard. A thin product script sets the config
+variables, may define hooks, and keeps its own usage text and its own
+`case ${1:-} in ... esac` dispatch. Sourcing the library has no side effects:
+it makes no smolvm call, sets no trap and prints nothing.
+
+`examples/demo-smolvm.sh` is a complete thin product script, and
+`tests/smolvm-lib.sh` tests the library through it with a fake `smolvm` on
+`PATH` and the real guard binary. `examples/guard.example.toml` and
+`examples/smolvm-runner.service.example` are the guard config and the systemd
+user unit for a product script.
+
+### Config variables
+
+Required, set before `svm_init`:
+
+| Variable | Meaning |
+| --- | --- |
+| `SVM_TAG` | Message prefix: `<tag>: <message>` |
+| `SVM_HOME` | State folder |
+| `SVM_NAME` | Machine name |
+| `SVM_IMAGE` | Image archive |
+| `SVM_GUARD_BIN` | Guard binary |
+| `SVM_ADDR` | Guard listen address, such as `127.0.0.1:43123` |
+
+Optional:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SVM_CPUS` | `4` | Virtual CPUs |
+| `SVM_MEM` | `8192` | Memory in MiB |
+| `SVM_KVM` | `/dev/kvm` | KVM device; it must be readable and writable |
+| `SVM_UNIT` | `SVM_TAG` | systemd user unit name in the "use: systemctl --user stop" hint |
+| `SVM_LAYOUT` | `v1` | Mount layout tag written to `run/layout` |
+| `SVM_LAYOUT_HINT` | empty | Text appended to the layout-mismatch message |
+| `SVM_GUEST_UID`, `SVM_GUEST_GID` | `1000` | Owner of the seed mounts |
+| `SVM_PROJECT_MOUNT` | `/workspace` | Guest path of the project |
+| `SVM_SEEDS` | empty | Array of `name:/guest/path`; host folder is `$SVM_HOME/name` |
+| `SVM_CREATE_ARGS` | empty | Extra `machine create` args after the mounts, before `--` |
+| `SVM_GUARD_EXAMPLE` | empty | Example `guard.toml` named in the preflight hint |
+| `SVM_ALLOW_EXAMPLE` | this repo's `allow.example.d` | Example allow list named in the preflight hint |
+| `SVM_IMAGE_HINT` | empty | Text for the missing-image message |
+| `SVM_WEB_PORT` | empty | Host and guest web port |
+| `SVM_WEB_PORT_VAR` | empty | Env var name shown in the busy-port hint |
+| `SVM_WEB_CMD` | empty | Array: the argv after `machine exec --name <name>` |
+| `SVM_WEB_LABEL` | `the web command` | Name used in the web messages |
+
+Each `SVM_SEEDS` entry is seeded once from the image in one `machine run`, in
+array order, and mounted read-write as
+`-v $SVM_HOME/name:/guest/path:uid=UID,gid=GID`. The seed folder uses mode
+0700, and a folder moves into place only after the whole run succeeded. The
+create mounts are the project, then each seed in array order, then
+`$SVM_HOME/trust:/opt/smolvm-guard:ro`, then `SVM_CREATE_ARGS`.
+
+### State layout
+
+```
+$SVM_HOME/guard/   guard.toml, allow.d/, token (0600), ca.pem, guard.jsonl
+$SVM_HOME/run/     guard.pid, guard.log, project, layout, serve.pid, web.url, web.out
+$SVM_HOME/trust/   a copy of the guard CA, mounted at /opt/smolvm-guard read-only
+$SVM_HOME/seed/    temporary seed folder, removed after a successful seed run
+$SVM_HOME/<name>/  one folder per SVM_SEEDS entry
+```
+
+### Hooks
+
+The library calls an optional product function only when `declare -F` finds
+it:
+
+| Hook | Called |
+| --- | --- |
+| `svm_hook_seeded SEED_DIR` | After a successful seed run, before the folders move into place |
+| `svm_hook_prepare` | Each start after seeding, before the running-machine early return |
+| `svm_hook_started` | After `machine start` only |
+| `svm_web_url WEB_OUT_FILE` | Reads the web URL; the default reads the JSON `url` field |
+
+A product may redefine `svm_web_url` after sourcing the library.
+
+### Functions
+
+`svm_init` validates the required config and derives the paths. Then:
+`svm_die`, `svm_say`, `svm_machine_state`, `svm_guard_alive`, `svm_serve_alive`,
+`svm_no_serve`, `svm_preflight`, `svm_start_guard`, `svm_stop_guard`,
+`svm_parse_project ARGS` (sets `SVM_PROJECT`, default `$PWD`),
+`svm_start_machine PROJECT`, `svm_start_web`, `svm_cmd_start ARGS`,
+`svm_cmd_stop`, `svm_cmd_serve ARGS`, `svm_cmd_url`, `svm_cmd_status`,
+`svm_require_running`, `svm_exec_tty CMD...`.
+
+### A minimal thin script
+
+```sh
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+. "$here/../scripts/smolvm-lib.sh"
+
+SVM_TAG=myapp
+SVM_HOME=${MYAPP_HOME:-$HOME/.local/state/myapp}
+SVM_NAME=myapp
+SVM_IMAGE=$SVM_HOME/myapp.tar
+SVM_GUARD_BIN=$here/../target/release/smolvm-guard
+SVM_ADDR=127.0.0.1:43123
+SVM_WEB_PORT=43124
+SVM_WEB_PORT_VAR=MYAPP_WEB_PORT
+SVM_SEEDS=(home:/home/agent)
+SVM_WEB_CMD=(myapp web --port "$SVM_WEB_PORT" --json)
+svm_init
+
+case ${1:-} in
+  start) shift; svm_cmd_start "$@" ;;
+  stop) svm_cmd_stop ;;
+  serve) shift; svm_cmd_serve "$@" ;;
+  url) svm_cmd_url ;;
+  status) svm_cmd_status ;;
+  login) svm_require_running; svm_exec_tty myapp login ;;
+  *) echo "usage: $0 {start|stop|serve|url|status|login}" >&2; exit 2 ;;
+esac
+```
+
+### systemd pattern
+
+Install `examples/smolvm-runner.service.example` as a user unit and replace
+`<product>`. `Type=exec` makes `serve` the main process, `KillMode=mixed`
+sends SIGTERM to it only, and `Restart=on-failure` restarts all three when the
+guard or the web command ends. `serve` stops the machine, then the guard, and
+exits 0 on SIGTERM; it exits 1 when a child ends.
+
+### Users
+
+`freehand-sandbox` runs Freehand and `openchamber-isolated` runs OpenChamber
+on this library. Both are thin product scripts: they set the variables, define
+their hooks and keep their own dispatch.
 
 ## GitHub over https
 
@@ -203,6 +331,7 @@ Notes:
 
 ```sh
 cargo test                                   # prelude vectors, verdict table, gateway flow
+bash tests/smolvm-lib.sh                     # runner library, fake smolvm, real guard
 scripts/smolvm-guard-e2e.sh --host-only      # built binary, fake gateway, no VM
 scripts/smolvm-guard-e2e.sh                  # real smolvm 1.40.6 VM; needs /dev/kvm
 ```
