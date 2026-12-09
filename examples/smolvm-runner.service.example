@@ -1,0 +1,29 @@
+# systemd user unit: a product script on scripts/smolvm-lib.sh, with its web
+# UI on 127.0.0.1. Replace <product> and <state> with your script name.
+#
+# The main process is `<product> serve`. It starts the guard, the machine and
+# the web command, and waits on the guard and the web command. When one of
+# them ends, it stops the machine and the guard and exits 1, so the machine
+# never runs on without its guard, and Restart=on-failure starts all three
+# again. KillMode=mixed sends SIGTERM to serve only: serve stops the machine
+# while the guard still runs, then the guard, and exits 0. Then systemd kills
+# what is left in the unit's cgroup (the smolvm VM process is in it).
+[Unit]
+Description=<product> in smolvm behind smolvm-guard, with its web UI
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=exec
+Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+WorkingDirectory=%h/Projects/<product>
+ExecStart=%h/.local/bin/<product> serve --project %h/Projects/<product>
+KillMode=mixed
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,6 +1,7 @@
-# smolvm-guard configuration for scripts/freehand-smolvm.sh. Copy it to
-# ~/.local/state/freehand-smolvm/guard/guard.toml. The script requires the
-# listen, token_file, allow_file, log_file and ca_cert lines as written here.
+# smolvm-guard configuration for a product script on scripts/smolvm-lib.sh.
+# Copy it to <SVM_HOME>/guard/guard.toml. The runner requires the listen,
+# token_file, allow_file, log_file and ca_cert lines as written here; the
+# listen value must match SVM_ADDR.
 listen = "127.0.0.1:43123"
 token_file = "token"
 allow_file = "allow.d"
@@ -15,7 +16,7 @@ key = []
 
 # API key mode: delete `key = []` above. The guard then binds api.anthropic.com
 # (x-api-key from ANTHROPIC_API_KEY) and api.openai.com (Bearer from
-# OPENAI_API_KEY), read from the environment of `freehand-smolvm.sh start`.
+# OPENAI_API_KEY), read from the environment of the runner's `start`.
 # Or list your own tables, for example a key file:
 #
 # [[key]]
