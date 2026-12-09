@@ -122,7 +122,12 @@ scripts/freehand-smolvm.sh login                   # claude auth login in the ma
 scripts/freehand-smolvm.sh status
 scripts/freehand-smolvm.sh stop                    # machine, then guard
 smolvm machine exec --name freehand -it -- freehand
+scripts/freehand-smolvm.sh serve [--project DIR]   # start, then the web UI; the systemd main process
+scripts/freehand-smolvm.sh url                     # the web UI address with its token
 ```
+
+`start` and `stop` refuse while `serve` runs. Use `systemctl --user stop
+freehand-smolvm` for the service.
 
 ### One-time setup
 
@@ -141,10 +146,14 @@ docker save freehand-kit:smolvm -o "$state/freehand-kit.tar"
 ```
 
 smolvm boots a `docker save` or OCI archive given as `--image ./file.tar`
-(smolvm `AGENTS.md`, "Local container images"). It caches the archive by
-hash and resolves it again at `machine start`, so a new `docker save`
-applies at the next start. The example config is subscription mode
-(`key = []`); its comments show API key mode.
+(smolvm `AGENTS.md`, "Local container images"). `machine create` stores the
+image by content hash (`local:<hash>`), so a changed archive does not apply
+to an existing machine (smolvm v1.40.6 `src/cli/machine.rs:6243-6260`,
+`src/data/image_source.rs:232-243`). To use a new image, run `stop`, then
+`smolvm machine delete --name freehand --force`, then `start`. The home
+folder, the Android SDK folder and the project are host folders, so they stay.
+The example config is subscription mode (`key = []`); its comments show API
+key mode.
 
 ### What `start` does
 
@@ -157,12 +166,29 @@ applies at the next start. The example config is subscription mode
    each part. A bad line stops the start with the guard's
    `allow.d/<part> line N:` error, and smolvm is not called. The pid and the
    guard's stderr are in `run/`; `guard/token` is created once (0600).
-3. The machine is created once (`machine create`), then started with
-   `--mediated-egress --egress-interceptor 127.0.0.1:43123` and the token in
-   `SMOLVM_INTERCEPTOR_TOKEN`. A running machine keeps running and uses the
-   restarted guard. After start, the script runs the Docker Sandboxes
-   lifecycle hooks of `freehand-kit.yaml` by hand: `chown` of the state
-   folder as root, then `freehand-setup` as `agent`.
+3. Seed, once: when `$state/home` or `$state/android-sdk` does not exist,
+   one `smolvm machine run --image ... -v $state/seed:/seed` (no network)
+   copies the image's `/home/agent` and `/opt/android-sdk` into
+   `$state/seed`. The folders move into place only when the whole run
+   succeeded. A host folder mounted over a guest path hides the image files
+   there, and smolvm copies nothing into it (smolvm v1.40.6
+   `crates/smolvm-agent/src/storage.rs:5925-5985`), so the seed run is
+   needed. A later start does not seed or overwrite an existing folder, and
+   a new image does not re-seed it.
+4. Migration, once: an existing `$state/freehand` (the Claude login and the
+   Freehand sessions of the previous version) moves to
+   `$state/home/.freehand` with one rename, and replaces the image's copy.
+   A machine that the previous version created has the old mounts (no
+   `run/layout` file): `start` refuses and prints the
+   `smolvm machine delete --name freehand --force` command, and moves
+   nothing. Files that the old machine keeps outside its mounts are lost when
+   you delete it.
+5. The machine is created once (`machine create`, with `--auto-ports`), then
+   started with `--mediated-egress --egress-interceptor 127.0.0.1:43123` and
+   the token in `SMOLVM_INTERCEPTOR_TOKEN`. A running machine keeps running
+   and uses the restarted guard. After start, the script runs the Docker
+   Sandboxes lifecycle hooks of `freehand-kit.yaml` by hand: `chown` of
+   `/home/agent/.freehand` as root, then `freehand-setup` as `agent`.
 
 The machine has `--net --net-backend virtio-net` and no egress rules: in
 mediated mode every TCP flow that matches no rule goes to the guard
@@ -173,14 +199,106 @@ virtio-net. smolvm's CLI has no flag for `egressRules`; the HTTP API does.
 | Mount | Host | Guest | Mode |
 |---|---|---|---|
 | Project | `--project DIR` (default: the current folder) | `/workspace` | read-write |
-| Freehand state, Claude login | `$state/freehand` (0700) | `/home/agent/.freehand` (`uid=1000,gid=1000`) | read-write |
+| Home folder: `~/.freehand` (Freehand state, Claude login), `~/.gradle`, caches, all other home files | `$state/home` (0700), seeded once from the image | `/home/agent` (`uid=1000,gid=1000`) | read-write |
+| Android SDK | `$state/android-sdk`, seeded once from the image | `/opt/android-sdk` (`uid=1000,gid=1000`) | read-write |
 | Guard CA | `$state/trust/ca.pem` (a copy) | `/opt/smolvm-guard/ca.pem` | read-only |
 
 The mounts are fixed when the machine is created. `start` with another
 project refuses and names the mounted one; stop the machine and run
-`smolvm machine delete --name freehand --force` to change it. The state
-folder is a host folder, so Freehand state and the Claude login survive
-`machine stop`, `machine delete` and a new image.
+`smolvm machine delete --name freehand --force` to change it. The home and
+SDK folders are host folders, as the `opencode-home` and `android-sdk`
+volumes of openchamber-isolated are. So the whole home, with Freehand state
+and the Claude login, and the SDK packages survive `machine stop`,
+`machine delete` and a new image. Like those volumes, an existing folder
+hides the image's later changes to `/home/agent` and `/opt/android-sdk`;
+`freehand-setup` still refreshes the kit links at each start. To take the
+image SDK again, stop, delete the machine, move `$state/android-sdk` away,
+and start. `uid=`/`gid=` set the owner that the guest sees for files that
+have no recorded owner (smolvm v1.40.6 `src/data/storage.rs:100-106`).
+
+Files outside these mounts are in the machine's container overlay. They
+survive `machine stop` and `machine start` and are lost at
+`machine delete` (smolvm v1.40.6 `src/cli/vm_common.rs:2180-2184`).
+
+### Web UI
+
+`serve` runs the foreground `freehand web --port 43124 --json` in the
+machine, with `-w /workspace`, through the kit launcher
+`/opt/freehand/bin/freehand`, so the `claude-agent` provider is there
+(`freehand web --background` starts a server without the provider; see the
+root `README.md`). Set `FREEHAND_SMOLVM_WEB_PORT` for another port.
+
+- **Bind and token (Freehand 0.1.3 `freehand/server.py`):** the server
+  listens on `127.0.0.1` only (line 1222). Every request needs the token
+  that the server makes at each start (`secrets.token_urlsafe(24)`, line
+  237); the address `http://127.0.0.1:<port>/?token=...` sets it as an
+  `HttpOnly`, `SameSite=Strict` cookie (lines 808-813). The `Host` header
+  must be `127.0.0.1:<port>` or `localhost:<port>` of its own port (lines
+  745-750), so the host port must equal the guest port.
+- **Port forward:** `machine create --auto-ports`. smolvm's `-p` connects to
+  the guest's virtio-net address, so a server on guest `127.0.0.1` gets
+  nothing (smolvm v1.40.6 `src/cli/port_listen.rs:3-6`). `--auto-ports`
+  uses the vsock port forwarder, which connects to guest `127.0.0.1:<port>`,
+  on virtio-net too, and keeps the port number
+  (`src/agent/launcher.rs:2044-2090`,
+  `crates/smolvm-agent/src/port_forward.rs:1-10`). The host listener binds
+  `127.0.0.1` and `[::1]` only; auto-ports refuse to start when
+  `SMOLVM_PUBLISH_ADDR` names another address
+  (`crates/smolvm-network/src/publish_bind.rs:87-100`,
+  `src/network/auto_ports.rs:265-273`). The script also refuses any
+  `SMOLVM_PUBLISH_ADDR`.
+- **Not through the guard:** the forwarded connection goes host listener,
+  vsock, guest agent, guest loopback. It is not a guest TCP flow, so the
+  egress decider is not asked. The guard still decides every flow that the
+  guest opens.
+- **Other guest ports:** `--auto-ports` also publishes every other guest
+  listener on port 1024 or higher on host loopback, within about 1 s
+  (`crates/smolvm-agent/src/auto_ports.rs:1-30`;
+  `src/network/auto_ports.rs:20-23`). smolvm skips a host port that is in
+  use, without an error (`src/network/auto_ports.rs:13-19`), so `serve`
+  refuses to start when `127.0.0.1:43124` is in use on the host, and waits
+  until the port answers.
+- **Address:** `scripts/freehand-smolvm.sh url` prints the address with the
+  token from `run/web.url` (0600). The token changes at each start of the
+  service; open the new address after a restart. The service output (the
+  journal) does not hold the token.
+
+### Run as a systemd user service
+
+`scripts/freehand-smolvm.service.example` runs `freehand-smolvm.sh serve`
+as the main process (`Type=exec`):
+
+- **Start:** the guard, then the machine (seed and migration on the first
+  start), then the web UI.
+- **Failure:** `serve` waits on the guard and on the `freehand web` exec,
+  which are both its child processes (`wait -n` with process IDs needs
+  bash 5.1 or later). When one of them ends (a guard crash,
+  a web UI crash, a VM crash), `serve` stops the machine, then the guard,
+  and exits 1. `Restart=on-failure` starts it again after 5 s. So the
+  machine does not run on without its guard. More than 5 starts in 10
+  minutes stop the restarts (`StartLimitBurst=5`).
+- **Stop:** `KillMode=mixed` sends SIGTERM to `serve` only. `serve` stops the
+  machine while the guard still runs, then the guard, and exits 0. Then
+  systemd kills what is left in the unit's cgroup. The smolvm VM process is
+  in that cgroup (smolvm v1.40.6 `src/agent/manager.rs:4988-5005`), and
+  `machine stop` sends SIGTERM after a graceful flush and SIGKILL after 15
+  more seconds (`src/agent/manager.rs:5330-5420`), so `TimeoutStopSec=60`.
+
+Install (edit the paths in the unit first: the repository, the project
+folder, and the `PATH` that holds `smolvm`):
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp scripts/freehand-smolvm.service.example ~/.config/systemd/user/freehand-smolvm.service
+systemctl --user daemon-reload
+systemctl --user enable --now freehand-smolvm
+sudo loginctl enable-linger "$USER"   # start at boot, and keep running after logout
+journalctl --user -u freehand-smolvm -f
+scripts/freehand-smolvm.sh url
+```
+
+The service user needs read and write access to `/dev/kvm` (for example the
+`kvm` group).
 
 **Guest trust:** `--extra-ca-roots` puts the guard CA into
 `/run/smolvm/ca-bundle.pem` and sets `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`,
@@ -221,11 +339,22 @@ parts without changes, no machine `freehand` exists, and a project folder
 | 3 | `smolvm machine exec --name freehand -- curl -sS -o /dev/null -w '%{http_code}\n' https://registry.npmjs.org/` | `200`; the log has `"host":"registry.npmjs.org","verdict":"redirect","reason":"allow_list"` with `resolved` | no 200, or no log line |
 | 4 | `smolvm machine exec --name freehand -- curl -sS -m 10 https://example.org/` | curl fails; the log has `"host":"example.org","verdict":"deny","reason":"not_allowed"` | curl gets a page, or no deny line |
 | 5 | `smolvm machine exec --name freehand -- sh -c 'echo from-guest > /workspace/guest-file.txt'`, then `cat ~/Projects/demo/guest-file.txt` on the host | `from-guest` on the host | the file is missing on the host |
-| 6 | `scripts/freehand-smolvm.sh login`; open the address in a browser, sign in, paste the code | `claude auth login` reports success; `$state/freehand/claude/` holds the login files on the host | the login fails, or the folder stays empty |
+| 6 | `scripts/freehand-smolvm.sh login`; open the address in a browser, sign in, paste the code | `claude auth login` reports success; `$state/home/.freehand/claude/` holds the login files on the host | the login fails, or the folder stays empty |
 | 7 | `smolvm machine exec --name freehand -it -- freehand --provider claude-agent -p 'Reply with the word ok'` | Freehand answers; the log has `"host":"api.anthropic.com","reason":"allow_list"` (splice, no key) | an auth error, or a `key_bound` line for api.anthropic.com |
 | 8 | `scripts/freehand-smolvm.sh stop`, then `scripts/freehand-smolvm.sh start` | stop prints `stopped`; the second start starts the machine without `machine create` | an error, or the guard still runs after stop |
 | 9 | Repeat step 7 without `login` | Freehand answers again with the same login | Claude Code asks for a login |
 | 10 | Add a part `allow.d/60-test.txt` with `example.org`, then `scripts/freehand-smolvm.sh start`, then step 4 | start prints `guard: allow.d/60-test.txt 1 entries`; curl now gets a page | no line for the part, or curl still fails |
+| 11 | `smolvm machine exec --name freehand -- sh -c 'ls -A ~; ls /opt/android-sdk'` | the home has the image files (for example `.bashrc`, `.profile`) and `.freehand`; the SDK has `build-tools`, `platform-tools`, `platforms` | an empty home or SDK: the mount hides the image files and the seed did not work |
+| 12 | `smolvm machine exec --name freehand -- sh -c 'mkdir -p ~/.gradle && echo kept > ~/.gradle/journey.txt'`, then `scripts/freehand-smolvm.sh stop`, `scripts/freehand-smolvm.sh start`, then `smolvm machine exec --name freehand -- cat /home/agent/.gradle/journey.txt` | `kept`; `$state/home/.gradle/journey.txt` is on the host; the second start prints no `seed:` line | the file is missing, or the start seeds again |
+| 13 | Build and `docker save` the image again (one-time setup), then `scripts/freehand-smolvm.sh stop`, `smolvm machine delete --name freehand --force`, `scripts/freehand-smolvm.sh start`, then the `cat` of step 12 and step 9 | `kept`; no `seed:` line; Freehand answers without a login | the file or the login is gone |
+| 14 | On a host of the previous version (a machine and `$state/freehand` with a login): `scripts/freehand-smolvm.sh start` | start refuses and prints `smolvm machine delete --name freehand --force`; `$state/freehand` is unchanged | start creates or starts a machine, or moves the folder |
+| 15 | Run the printed commands (`stop`, `machine delete`), then `start`, then step 9 | start prints `seed: copying home android-sdk from the image` and `moved .../freehand to .../home/.freehand`; Freehand answers without a login | a login prompt, or `$state/freehand` still exists |
+| 16 | Install the service ("Run as a systemd user service"), then `systemctl --user is-active freehand-smolvm` and `scripts/freehand-smolvm.sh url` | `active`; an address `http://127.0.0.1:43124/?token=...`; `journalctl --user -u freehand-smolvm` has `serve: ready` and no token | `failed`, no address, or the token in the journal |
+| 17 | Set `"provider": "claude-agent"` in `$state/home/.freehand/config.json` (the web settings do not offer this provider), then `systemctl --user restart freehand-smolvm`, open the new `url` address in a browser on the host, start a new session, and send `Reply with the word ok` | the Freehand page opens and answers; `guard.jsonl` has the `api.anthropic.com` splice line and no line for port 43124 | no page, no answer, or a guard line for the inbound connection |
+| 18 | On the host: `ss -ltn 'sport = :43124'`; from another computer on the network: `curl -m 5 http://<host address>:43124/` | `ss` lists only `127.0.0.1:43124` and `[::1]:43124`; curl fails to connect | a `0.0.0.0`, `*` or other address, or curl gets any HTTP answer |
+| 19 | `kill -9 "$(cat $state/run/guard.pid)"`, then after 10 s `systemctl --user show -p NRestarts freehand-smolvm`, `scripts/freehand-smolvm.sh status` and `url` | the journal has `serve: the guard ended`, then the machine stop, then a new `serve: ready`; `NRestarts` is 1 higher; guard, machine and serve run again; `url` prints a new token | the machine runs while no guard runs, or the service stays `failed` |
+| 20 | `systemctl --user stop freehand-smolvm`, then `scripts/freehand-smolvm.sh status` and `systemctl --user show -p Result freehand-smolvm` | guard `stopped`, machine `stopped`, serve `stopped`; `Result=success`; the journal has the machine stop before the guard ended | a running guard or machine, or `Result` is not `success` |
+| 21 | `systemctl --user start freehand-smolvm`, then reboot the host and do not log in; log in over SSH and run `systemctl --user is-active freehand-smolvm`; then log out and in again and run it again | `active` both times; `url` prints an address that opens the page | `inactive` or `failed`: check `loginctl show-user "$USER" -p Linger` (must be `yes`) |
 
 ## GitHub over https
 
@@ -329,3 +458,10 @@ scripts/smolvm-guard-e2e.sh                  # real smolvm 1.40.6 VM; needs /dev
   offers HTTP/1.1 only.
 - `--extra-ca-roots` with mediated egress is supported per smolvm's source,
   not yet confirmed on a VM (step 2 of the VM journey).
+- `--auto-ports` publishes every guest listener on port 1024 or higher on
+  host loopback, not only the web UI. smolvm v1.40.6 has no option for one
+  port; `--auto-ports-exclude PORT` removes single ports.
+- The seed, the migration, the web UI and the service are tested with a fake
+  smolvm only; steps 11-21 of the VM journey are not yet run.
+- `systemd-analyze verify` did not run on the example unit: the development
+  environment has no systemd.
